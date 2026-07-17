@@ -47,6 +47,7 @@ drive-download-*.zip
 .idea/
 
 # ───── Artefak runtime ─────
+data/mobile.db
 data/mobile.db-shm
 data/mobile.db-wal
 *.apk
