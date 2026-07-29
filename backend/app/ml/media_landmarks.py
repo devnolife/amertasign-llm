@@ -119,7 +119,14 @@ def video_sampled_frame_hands(
     return sampled
 
 
-def video_hands(path: Path, num_hands: int = 2, stride: int = 2) -> list[list[dict]]:
+def video_hands_timed(
+    path: Path, num_hands: int = 2, stride: int = 2
+) -> tuple[list[list[dict]], list[int]]:
+    """Landmark per frame video + timestamp milidetiknya (untuk segmentasi).
+
+    Frame tanpa deteksi di awal/akhir dibuang; yang di tengah dipertahankan
+    (list tangan kosong) sebagai penanda jeda antar gerakan.
+    """
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
     if not HAND_MODEL.exists():
         raise RuntimeError(f"Model HandLandmarker tidak ditemukan: {HAND_MODEL}")
@@ -133,6 +140,7 @@ def video_hands(path: Path, num_hands: int = 2, stride: int = 2) -> list[list[di
         num_hands=num_hands,
     )
     frames: list[list[dict]] = []
+    timestamps: list[int] = []
     detected: list[bool] = []
     frame_index = 0
     try:
@@ -150,13 +158,19 @@ def video_hands(path: Path, num_hands: int = 2, stride: int = 2) -> list[list[di
                     )
                     hands = _to_hands(result)
                     frames.append(hands)
+                    timestamps.append(timestamp_ms)
                     detected.append(bool(hands))
                 frame_index += 1
     finally:
         capture.release()
 
     if not any(detected):
-        return []
+        return [], []
     first = detected.index(True)
     last = len(detected) - 1 - detected[::-1].index(True)
-    return frames[first : last + 1]
+    return frames[first : last + 1], timestamps[first : last + 1]
+
+
+def video_hands(path: Path, num_hands: int = 2, stride: int = 2) -> list[list[dict]]:
+    frames, _ = video_hands_timed(path, num_hands=num_hands, stride=stride)
+    return frames

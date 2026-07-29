@@ -108,6 +108,40 @@ def kind_for_label(stage: str, label: str) -> Optional[str]:
     return None
 
 
+def predict_frame_labels(
+    mode: str, stage: str, frames: list
+) -> Optional[list[tuple[Optional[str], float]]]:
+    """Label top-1 per frame dengan SATU panggilan predict_proba (untuk segmentasi).
+
+    Mengembalikan (label, confidence) per frame; frame tanpa tangan -> (None, 0.0).
+    None bila model belum tersedia.
+    """
+    bundle = _load_bundle(mode, stage)
+    if bundle is None:
+        return None
+    max_hands = bundle.get("max_hands", max_hands_for_mode(mode))
+    clf, labels = bundle["clf"], bundle["labels"]
+
+    results: list[tuple[Optional[str], float]] = [(None, 0.0)] * len(frames)
+    features: list[np.ndarray] = []
+    indices: list[int] = []
+    for i, hands in enumerate(frames):
+        if hands:
+            features.append(frame_to_features(hands, max_hands=max_hands))
+            indices.append(i)
+    if not features:
+        return results
+    proba = clf.predict_proba(np.stack(features))
+    best = np.argmax(proba, axis=1)
+    for row, frame_index in enumerate(indices):
+        label_index = int(best[row])
+        results[frame_index] = (
+            str(labels[label_index]),
+            float(proba[row, label_index]),
+        )
+    return results
+
+
 def _predict_with_bundle(
     bundle: dict,
     features: np.ndarray,
