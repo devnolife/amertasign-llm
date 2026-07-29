@@ -10,7 +10,9 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 Mode = Literal["BISINDO", "SIBI"]
-Stage = Literal["abjad", "kata", "kalimat"]
+Stage = Literal["abjad", "kata", "kalimat", "auto"]
+# Jenis label hasil pengenalan, ditentukan server dari model/kelas asal.
+Kind = Literal["huruf", "angka", "kata"]
 Handedness = Literal["Left", "Right"]
 
 NUM_HAND_LANDMARKS = 21  # standar MediaPipe Hands
@@ -50,6 +52,7 @@ class SequencePayload(BaseModel):
 class Candidate(BaseModel):
     label: str
     confidence: float
+    kind: Optional[Kind] = None
 
 
 class RecognitionResult(BaseModel):
@@ -62,3 +65,5 @@ class RecognitionResult(BaseModel):
     stage: Stage
     model_loaded: bool = False
     note: Optional[str] = None
+    # Jenis label final ("huruf" | "angka" | "kata"); None bila text kosong.
+    kind: Optional[Kind] = None

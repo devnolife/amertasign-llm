@@ -95,6 +95,19 @@ def predict_frame(payload: FramePayload, top_k: int = 3) -> RecognitionResult:
     )
 
 
+def kind_for_label(stage: str, label: str) -> Optional[str]:
+    """Jenis label berdasarkan model/kelas asalnya (bukan tebakan klien).
+
+    Model "abjad" hanya berisi kelas huruf; pada model "kata", kelas angka
+    memakai label digit ("1".."19") dan sisanya kelas kata.
+    """
+    if stage == "abjad":
+        return "huruf"
+    if stage == "kata":
+        return "angka" if label.isdigit() else "kata"
+    return None
+
+
 def _predict_with_bundle(
     bundle: dict,
     features: np.ndarray,
@@ -106,17 +119,26 @@ def _predict_with_bundle(
     labels = bundle["labels"]
     proba = clf.predict_proba(features)[0]
     order = np.argsort(proba)[::-1][:top_k]
-    candidates = [Candidate(label=labels[i], confidence=float(proba[i])) for i in order]
+    candidates = [
+        Candidate(
+            label=str(labels[i]),
+            confidence=float(proba[i]),
+            kind=kind_for_label(stage, str(labels[i])),
+        )
+        for i in order
+    ]
 
     best = candidates[0]
-    text = best.label if best.confidence >= settings.min_confidence else ""
+    passed = best.confidence >= settings.min_confidence
     return RecognitionResult(
-        text=text,
+        text=best.label if passed else "",
+        kind=best.kind if passed else None,
         confidence=best.confidence,
         candidates=candidates,
         mode=mode,
         stage=stage,
         model_loaded=True,
+        note=None if passed else "Isyarat belum dikenali, coba ulangi.",
     )
 
 

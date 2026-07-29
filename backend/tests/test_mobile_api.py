@@ -538,3 +538,188 @@ def test_media_static_cache_control_and_range(client: TestClient) -> None:
     res = client.get(url, headers={"If-None-Match": etag})
     assert res.status_code == 304
     assert res.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+def _fake_hand() -> dict:
+    return {
+        "handedness": "Right",
+        "score": 0.99,
+        "landmarks": [{"x": 0.5, "y": 0.5, "z": 0.0} for _ in range(21)],
+    }
+
+
+def _recognition(text: str, kind, confidence: float, stage: str, candidates) -> "object":
+    from app.schemas.landmarks import Candidate, RecognitionResult
+
+    return RecognitionResult(
+        text=text,
+        kind=kind,
+        confidence=confidence,
+        candidates=[Candidate(**c) for c in candidates],
+        mode="BISINDO",
+        stage=stage,
+        model_loaded=True,
+        note=None if text else "Isyarat belum dikenali, coba ulangi.",
+    )
+
+
+def _patch_sign_models(monkeypatch, sequence_result, frame_result):
+    """Tukar deteksi MediaPipe + kedua model dengan hasil kalengan."""
+    import app.routers.mobile_translation as tr
+
+    monkeypatch.setattr(tr, "image_hands", lambda path: [_fake_hand()])
+    monkeypatch.setattr(tr, "video_hands", lambda path: [[_fake_hand()]])
+    monkeypatch.setattr(
+        tr, "video_sampled_frame_hands", lambda path: [[_fake_hand()], [_fake_hand()]]
+    )
+    monkeypatch.setattr(tr, "predict_sequence", lambda payload: sequence_result)
+    monkeypatch.setattr(tr, "predict_frame", lambda payload: frame_result)
+
+
+def test_sign_to_text_auto_video_letter_wins(client: TestClient, monkeypatch) -> None:
+    sequence = _recognition(
+        "", None, 0.43, "kata",
+        [
+            {"label": "10", "confidence": 0.43, "kind": "angka"},
+            {"label": "Mereka", "confidence": 0.21, "kind": "kata"},
+        ],
+    )
+    frame = _recognition(
+        "A", "huruf", 0.93, "abjad",
+        [{"label": "A", "confidence": 0.93, "kind": "huruf"}],
+    )
+    _patch_sign_models(monkeypatch, sequence, frame)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["text"] == "A"
+    assert data["kind"] == "huruf"
+    assert data["stage"] == "auto"
+    assert data["confidence"] == 0.93
+    assert data["model_loaded"] is True
+    # Kandidat kedua model tergabung, terurut confidence, masing-masing ber-kind.
+    labels = [(c["label"], c["kind"]) for c in data["candidates"]]
+    assert labels == [("A", "huruf"), ("10", "angka"), ("Mereka", "kata")]
+
+
+def test_sign_to_text_auto_video_word_wins(client: TestClient, monkeypatch) -> None:
+    sequence = _recognition(
+        "Makan", "kata", 0.88, "kata",
+        [
+            {"label": "Makan", "confidence": 0.88, "kind": "kata"},
+            {"label": "10", "confidence": 0.07, "kind": "angka"},
+        ],
+    )
+    frame = _recognition(
+        "", None, 0.41, "abjad",
+        [{"label": "M", "confidence": 0.41, "kind": "huruf"}],
+    )
+    _patch_sign_models(monkeypatch, sequence, frame)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    data = res.json()["data"]
+    assert (data["text"], data["kind"]) == ("Makan", "kata")
+    # Angka dari model kata tetap ber-kind "angka".
+    kinds = {c["label"]: c["kind"] for c in data["candidates"]}
+    assert kinds["10"] == "angka" and kinds["M"] == "huruf"
+
+
+def test_sign_to_text_auto_below_threshold_note(client: TestClient, monkeypatch) -> None:
+    sequence = _recognition(
+        "", None, 0.4, "kata", [{"label": "19", "confidence": 0.4, "kind": "angka"}]
+    )
+    frame = _recognition(
+        "", None, 0.3, "abjad", [{"label": "B", "confidence": 0.3, "kind": "huruf"}]
+    )
+    _patch_sign_models(monkeypatch, sequence, frame)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    data = res.json()["data"]
+    assert data["text"] == ""
+    assert data["kind"] is None
+    assert data["note"] == "Isyarat belum dikenali, coba ulangi."
+
+
+def test_sign_to_text_auto_image_uses_alphabet_model(client: TestClient, monkeypatch) -> None:
+    frame = _recognition(
+        "C", "huruf", 0.91, "abjad",
+        [{"label": "C", "confidence": 0.91, "kind": "huruf"}],
+    )
+    _patch_sign_models(monkeypatch, None, frame)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("galeri.jpg", b"fake-image", "image/jpeg")},
+    )
+    data = res.json()["data"]
+    assert (data["text"], data["kind"], data["stage"]) == ("C", "huruf", "auto")
+
+
+def test_sign_to_text_legacy_stages_unchanged(client: TestClient, monkeypatch) -> None:
+    frame = _recognition(
+        "B", "huruf", 0.9, "abjad",
+        [{"label": "B", "confidence": 0.9, "kind": "huruf"}],
+    )
+    sequence = _recognition(
+        "1", "angka", 0.99, "kata",
+        [{"label": "1", "confidence": 0.99, "kind": "angka"}],
+    )
+    _patch_sign_models(monkeypatch, sequence, frame)
+
+    # stage=abjad menolak video (perilaku lama dipertahankan).
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "abjad"},
+        files={"file": ("isyarat.mp4", b"fake", "video/mp4")},
+    )
+    assert res.status_code == 400
+    assert res.json()["error"]["code"] == "STAGE_MEDIA_MISMATCH"
+
+    # stage=kata menolak gambar.
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "kata"},
+        files={"file": ("foto.jpg", b"fake", "image/jpeg")},
+    )
+    assert res.status_code == 400
+
+    # stage=abjad + gambar tetap jalan; kind kini ikut terkirim (additive).
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "abjad"},
+        files={"file": ("foto.jpg", b"fake", "image/jpeg")},
+    )
+    data = res.json()["data"]
+    assert (data["text"], data["kind"], data["stage"]) == ("B", "huruf", "abjad")
+
+    # stage=kata + video: label angka ber-kind "angka".
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "kata"},
+        files={"file": ("isyarat.mp4", b"fake", "video/mp4")},
+    )
+    data = res.json()["data"]
+    assert (data["text"], data["kind"], data["stage"]) == ("1", "angka", "kata")
+
+
+def test_kind_for_label_mapping() -> None:
+    from app.ml.registry import kind_for_label
+
+    assert kind_for_label("abjad", "A") == "huruf"
+    assert kind_for_label("kata", "10") == "angka"
+    assert kind_for_label("kata", "Mereka") == "kata"
+    assert kind_for_label("kalimat", "Halo") is None

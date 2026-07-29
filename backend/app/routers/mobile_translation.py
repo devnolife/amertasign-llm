@@ -15,9 +15,14 @@ from app.config import settings
 from app.mobile.deps import ApiError, get_db, ok
 from app.mobile.models import DictionaryEntry, SignMedia
 from app.mobile.sign_media import AVATAR_LABELS, AVATARS, DEFAULT_AVATAR, avatar_coverage
-from app.ml.media_landmarks import image_hands, video_hands
+from app.ml.media_landmarks import image_hands, video_hands, video_sampled_frame_hands
 from app.ml.registry import predict_frame, predict_sequence
-from app.schemas.landmarks import FramePayload, SequencePayload
+from app.schemas.landmarks import (
+    Candidate,
+    FramePayload,
+    RecognitionResult,
+    SequencePayload,
+)
 
 router = APIRouter(prefix="/api/v1/translate", tags=["mobile-translation"])
 
@@ -37,7 +42,7 @@ class TextToSignRequest(BaseModel):
 
 
 UploadedMedia = Annotated[UploadFile, File(description="Gambar atau video isyarat")]
-RecognitionStage = Annotated[Literal["abjad", "kata"], Form()]
+RecognitionStage = Annotated[Literal["abjad", "kata", "auto"], Form()]
 
 
 def _absolute_url(request: Request, value: str) -> str:
@@ -238,9 +243,91 @@ def list_avatars(db: Session = Depends(get_db)) -> dict:
     )
 
 
+def _predict_image_frame(temp_path: Path, stage: str) -> RecognitionResult:
+    """Jalankan model abjad pada satu gambar; stage respons mengikuti permintaan."""
+    hands = image_hands(temp_path)
+    result = predict_frame(FramePayload(mode="BISINDO", stage="abjad", hands=hands))
+    if stage != "abjad":
+        result = result.model_copy(update={"stage": stage})
+    return result
+
+
+def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[Candidate]:
+    """Gabungkan kandidat beberapa model, dedup per label, urut confidence."""
+    best_by_label: dict[str, Candidate] = {}
+    for result in results:
+        for candidate in result.candidates:
+            current = best_by_label.get(candidate.label)
+            if current is None or candidate.confidence > current.confidence:
+                best_by_label[candidate.label] = candidate
+    ranked = sorted(best_by_label.values(), key=lambda c: c.confidence, reverse=True)
+    return ranked[:limit]
+
+
+def _auto_video_result(temp_path: Path) -> RecognitionResult:
+    """Stage auto untuk video: model kata (urutan) vs model abjad (frame tengah).
+
+    Kandidat terbaik dari kedua model dibandingkan; pemenang = yang lolos ambang
+    confidence, atau bila keduanya lolos/gagal, yang confidence-nya tertinggi.
+    """
+    frames = video_hands(temp_path)
+    sequence_result: RecognitionResult | None = None
+    if frames:
+        sequence_result = predict_sequence(
+            SequencePayload(mode="BISINDO", stage="kata", frames=frames)
+        )
+
+    frame_result: RecognitionResult | None = None
+    for hands in video_sampled_frame_hands(temp_path):
+        if not hands:
+            continue
+        result = predict_frame(
+            FramePayload(mode="BISINDO", stage="abjad", hands=hands)
+        )
+        if frame_result is None or result.confidence > frame_result.confidence:
+            frame_result = result
+
+    contenders = [
+        result
+        for result in (sequence_result, frame_result)
+        if result is not None and result.model_loaded and result.candidates
+    ]
+    if not contenders:
+        fallback = sequence_result or frame_result
+        note = (
+            fallback.note
+            if fallback is not None and fallback.note
+            else "Tidak ada tangan terdeteksi."
+        )
+        return RecognitionResult(
+            text="",
+            confidence=0.0,
+            mode="BISINDO",
+            stage="auto",
+            model_loaded=any(
+                result.model_loaded
+                for result in (sequence_result, frame_result)
+                if result is not None
+            ),
+            note=note,
+        )
+
+    winner = max(contenders, key=lambda r: (bool(r.text), r.confidence))
+    return RecognitionResult(
+        text=winner.text,
+        kind=winner.kind,
+        confidence=winner.confidence,
+        candidates=_merge_candidates(contenders),
+        mode="BISINDO",
+        stage="auto",
+        model_loaded=True,
+        note=winner.note,
+    )
+
+
 @router.post("/sign-to-text")
 def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict:
-    """Kenali isyarat dari foto (abjad) atau video (kata) yang diunggah."""
+    """Kenali isyarat dari foto/video; stage "auto" memilih model terbaik sendiri."""
     suffix = Path(file.filename or "upload").suffix.lower()
     image_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     video_extensions = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
@@ -252,7 +339,7 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
     if stage == "kata" and suffix not in video_extensions:
         raise ApiError(400, "STAGE_MEDIA_MISMATCH", "Mode kata membutuhkan video.")
 
-    max_bytes = 30 * 1024 * 1024
+    max_bytes = 40 * 1024 * 1024
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
@@ -261,14 +348,14 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
             while chunk := file.file.read(1024 * 1024):
                 total += len(chunk)
                 if total > max_bytes:
-                    raise ApiError(413, "MEDIA_TOO_LARGE", "Ukuran media maksimal 30 MB.")
+                    raise ApiError(413, "MEDIA_TOO_LARGE", "Ukuran media maksimal 40 MB.")
                 temp.write(chunk)
 
-        if stage == "abjad":
-            hands = image_hands(temp_path)
-            result = predict_frame(
-                FramePayload(mode="BISINDO", stage="abjad", hands=hands)
-            )
+        if suffix in image_extensions:
+            # stage "abjad" atau "auto" dengan gambar: cukup model abjad.
+            result = _predict_image_frame(temp_path, stage)
+        elif stage == "auto":
+            result = _auto_video_result(temp_path)
         else:
             frames = video_hands(temp_path)
             result = predict_sequence(
