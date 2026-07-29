@@ -563,17 +563,28 @@ def _recognition(text: str, kind, confidence: float, stage: str, candidates) -> 
     )
 
 
-def _patch_sign_models(monkeypatch, sequence_result, frame_result):
+def _patch_sign_models(
+    monkeypatch, sequence_result, frame_result, per_frame_labels=None, frames=None
+):
     """Tukar deteksi MediaPipe + kedua model dengan hasil kalengan."""
     import app.routers.mobile_translation as tr
 
+    if frames is None:
+        frames = [[_fake_hand()] for _ in range(12)]
+    timestamps = [i * 67 for i in range(len(frames))]
     monkeypatch.setattr(tr, "image_hands", lambda path: [_fake_hand()])
-    monkeypatch.setattr(tr, "video_hands", lambda path: [[_fake_hand()]])
+    monkeypatch.setattr(tr, "video_hands", lambda path: frames)
+    monkeypatch.setattr(tr, "video_hands_timed", lambda path: (frames, timestamps))
     monkeypatch.setattr(
         tr, "video_sampled_frame_hands", lambda path: [[_fake_hand()], [_fake_hand()]]
     )
-    monkeypatch.setattr(tr, "predict_sequence", lambda payload: sequence_result)
+    if callable(sequence_result):
+        monkeypatch.setattr(tr, "predict_sequence", sequence_result)
+    else:
+        monkeypatch.setattr(tr, "predict_sequence", lambda payload: sequence_result)
     monkeypatch.setattr(tr, "predict_frame", lambda payload: frame_result)
+    labels = per_frame_labels or [(None, 0.0)] * len(frames)
+    monkeypatch.setattr(tr, "predict_frame_labels", lambda mode, stage, f: labels)
 
 
 def test_sign_to_text_auto_video_letter_wins(client: TestClient, monkeypatch) -> None:
@@ -723,3 +734,126 @@ def test_kind_for_label_mapping() -> None:
     assert kind_for_label("kata", "10") == "angka"
     assert kind_for_label("kata", "Mereka") == "kata"
     assert kind_for_label("kalimat", "Halo") is None
+
+
+def test_sign_to_text_auto_multi_letters_joined(client: TestClient, monkeypatch) -> None:
+    """Rekaman berisi 3 huruf berurutan → hasil disambung "ABC" + segments."""
+    frames = [[_fake_hand()] for _ in range(26)]
+    per_frame = (
+        [("A", 0.95)] * 8  # tahan huruf A
+        + [("Q", 0.3)] * 2  # transisi (run pendek/di bawah ambang → diabaikan)
+        + [("B", 0.9)] * 8
+        + [("C", 0.88)] * 8
+    )
+    sequence = _recognition(
+        "Lari", "kata", 0.7, "kata",
+        [{"label": "Lari", "confidence": 0.7, "kind": "kata"}],
+    )
+    frame = _recognition(
+        "A", "huruf", 0.95, "abjad",
+        [{"label": "A", "confidence": 0.95, "kind": "huruf"}],
+    )
+    _patch_sign_models(monkeypatch, sequence, frame, per_frame_labels=per_frame, frames=frames)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["text"] == "ABC"
+    assert data["kind"] == "huruf"
+    assert data["stage"] == "auto"
+    segments = data["segments"]
+    assert [s["label"] for s in segments] == ["A", "B", "C"]
+    assert all(s["kind"] == "huruf" for s in segments)
+    assert segments[0]["startMs"] < segments[1]["startMs"] < segments[2]["startMs"]
+    assert all(s["endMs"] >= s["startMs"] for s in segments)
+    # Kandidat pertama = bacaan gabungan; alternatif model tunggal menyusul.
+    assert data["candidates"][0]["label"] == "ABC"
+
+
+def test_sign_to_text_auto_multi_words_gap_split(client: TestClient, monkeypatch) -> None:
+    """Dua kata dipisah jeda tanpa tangan → dikenali per potongan lalu digabung."""
+    frames = (
+        [[_fake_hand()] for _ in range(10)]
+        + [[] for _ in range(6)]  # tangan diturunkan sejenak
+        + [[_fake_hand()] for _ in range(10)]
+    )
+    outputs = [
+        _recognition("Makan", "kata", 0.9, "kata", [{"label": "Makan", "confidence": 0.9, "kind": "kata"}]),
+        _recognition("Minum", "kata", 0.85, "kata", [{"label": "Minum", "confidence": 0.85, "kind": "kata"}]),
+        _recognition("Makan", "kata", 0.9, "kata", [{"label": "Makan", "confidence": 0.9, "kind": "kata"}]),
+    ]
+    calls = {"n": 0}
+
+    def fake_sequence(payload):
+        # Panggilan 1 = urutan penuh; 2 & 3 = potongan per kata.
+        result = outputs[0] if calls["n"] == 0 else outputs[(calls["n"] - 1) % 2 + 1]
+        calls["n"] += 1
+        return result
+
+    frame = _recognition(
+        "", None, 0.2, "abjad", [{"label": "M", "confidence": 0.2, "kind": "huruf"}]
+    )
+    _patch_sign_models(monkeypatch, fake_sequence, frame, frames=frames)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["text"] == "Minum Makan"  # sesuai urutan hasil potongan fake
+    assert data["kind"] == "kata"
+    assert [s["label"] for s in data["segments"]] == ["Minum", "Makan"]
+
+
+def test_sign_to_text_auto_single_gesture_unchanged(client: TestClient, monkeypatch) -> None:
+    """Satu gerakan (satu run huruf saja) → perilaku lama tanpa segments."""
+    frames = [[_fake_hand()] for _ in range(16)]
+    per_frame = [("A", 0.93)] * 16
+    sequence = _recognition(
+        "", None, 0.4, "kata", [{"label": "10", "confidence": 0.4, "kind": "angka"}]
+    )
+    frame = _recognition(
+        "A", "huruf", 0.93, "abjad",
+        [{"label": "A", "confidence": 0.93, "kind": "huruf"}],
+    )
+    _patch_sign_models(monkeypatch, sequence, frame, per_frame_labels=per_frame, frames=frames)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    data = res.json()["data"]
+    assert (data["text"], data["kind"]) == ("A", "huruf")
+    assert data["segments"] is None
+
+
+def test_sign_to_text_auto_word_beats_letter_holds(client: TestClient, monkeypatch) -> None:
+    """Hold statis di dalam satu kata (mis. K lalu R pada 'Rajin') tidak boleh
+    dibaca sebagai ejaan bila model kata sangat yakin."""
+    frames = [[_fake_hand()] for _ in range(26)]
+    per_frame = [("K", 1.0)] * 10 + [("R", 0.9)] * 16
+    sequence = _recognition(
+        "Rajin", "kata", 0.99, "kata",
+        [{"label": "Rajin", "confidence": 0.99, "kind": "kata"}],
+    )
+    frame = _recognition(
+        "K", "huruf", 0.7, "abjad",
+        [{"label": "K", "confidence": 0.7, "kind": "huruf"}],
+    )
+    _patch_sign_models(monkeypatch, sequence, frame, per_frame_labels=per_frame, frames=frames)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "auto"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    data = res.json()["data"]
+    assert (data["text"], data["kind"]) == ("Rajin", "kata")
+    assert data["segments"] is None

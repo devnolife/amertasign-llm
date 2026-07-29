@@ -55,6 +55,16 @@ class Candidate(BaseModel):
     kind: Optional[Kind] = None
 
 
+class Segment(BaseModel):
+    """Satu gerakan hasil segmentasi rekaman multi-isyarat (stage auto)."""
+
+    label: str
+    kind: Optional[Kind] = None
+    confidence: float
+    startMs: int
+    endMs: int
+
+
 class RecognitionResult(BaseModel):
     """Hasil pengenalan yang dikirim balik ke frontend."""
 
@@ -67,3 +77,5 @@ class RecognitionResult(BaseModel):
     note: Optional[str] = None
     # Jenis label final ("huruf" | "angka" | "kata"); None bila text kosong.
     kind: Optional[Kind] = None
+    # Rangkaian gerakan bila rekaman berisi beberapa isyarat berurutan (additive).
+    segments: Optional[list[Segment]] = None
