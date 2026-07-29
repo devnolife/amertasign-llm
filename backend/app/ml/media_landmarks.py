@@ -74,6 +74,51 @@ def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
     return _to_hands(result)
 
 
+def video_sampled_frame_hands(
+    path: Path,
+    positions: tuple[float, ...] = (0.35, 0.45, 0.5, 0.55, 0.65),
+    num_hands: int = 2,
+) -> list[list[dict]]:
+    """Landmark dari beberapa frame diam di sekitar tengah video (untuk stage auto).
+
+    Tiap frame dideteksi dalam mode IMAGE (independen), sehingga hasilnya setara
+    dengan foto tunggal yang dikirim ke model abjad.
+    """
+    cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
+    if not HAND_MODEL.exists():
+        raise RuntimeError(f"Model HandLandmarker tidak ditemukan: {HAND_MODEL}")
+    capture = cv2.VideoCapture(str(path))
+    if not capture.isOpened():
+        raise ValueError("Video tidak dapat dibaca.")
+    sampled: list[list[dict]] = []
+    try:
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if frame_count <= 0:
+            return []
+        indices = sorted(
+            {min(frame_count - 1, max(0, int(frame_count * pos))) for pos in positions}
+        )
+        options = Options(
+            base_options=BaseOptions(model_asset_path=str(HAND_MODEL)),
+            running_mode=RunningMode.IMAGE,
+            num_hands=num_hands,
+        )
+        with HandLandmarker.create_from_options(options) as detector:
+            for index in indices:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                ok, frame = capture.read()
+                if not ok:
+                    continue
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                result = detector.detect(
+                    mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                )
+                sampled.append(_to_hands(result))
+    finally:
+        capture.release()
+    return sampled
+
+
 def video_hands(path: Path, num_hands: int = 2, stride: int = 2) -> list[list[dict]]:
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
     if not HAND_MODEL.exists():
