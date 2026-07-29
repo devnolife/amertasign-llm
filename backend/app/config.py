@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     public_base_url: str = ""
     auto_sync_sign_media: bool = True
+    # Durasi tahan (ms) yang disarankan untuk unit bergambar (ejaan huruf).
+    sign_image_duration_ms: int = 1600
+    # Avatar peraga default bila klien tidak meminta / data belum tersedia.
+    sign_default_avatar: str = "male"
 
 
 settings = Settings()

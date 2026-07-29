@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 import uuid
 
-from sqlalchemy import Boolean, Float, ForeignKey, Index, String, Text
+from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.mobile.db import Base
@@ -83,8 +83,40 @@ class DictionaryEntry(Base):
     favorites: Mapped[list["Favorite"]] = relationship(
         back_populates="entry", cascade="all, delete-orphan"
     )
+    media: Mapped[list["SignMedia"]] = relationship(
+        back_populates="entry", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (Index("ix_dictionary_type_category", "type", "category"),)
+
+
+class SignMedia(Base):
+    """Aset peraga per avatar (male/female) untuk satu entri kamus.
+
+    id deterministik "{entry_id}:{avatar}:{media_type}" agar upsert idempoten
+    (sync boleh berjalan berulang di beberapa worker tanpa duplikasi).
+    """
+
+    __tablename__ = "sign_media"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    entry_id: Mapped[str] = mapped_column(
+        ForeignKey("dictionary_entries.id", ondelete="CASCADE"), index=True
+    )
+    avatar: Mapped[str] = mapped_column(String(8))  # male|female
+    media_type: Mapped[str] = mapped_column(String(8))  # video|image
+    url: Mapped[str] = mapped_column(String(512))  # relatif, sudah berisi ?v=<hash>
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Versi konten (hash file) + sidik jari sumber (mtime:size) untuk melewati
+    # ffprobe saat file tidak berubah.
+    version: Mapped[str] = mapped_column(String(40), default="")
+    src_fingerprint: Mapped[str] = mapped_column(String(64), default="")
+
+    entry: Mapped[DictionaryEntry] = relationship(back_populates="media")
+
+    __table_args__ = (Index("ix_sign_media_entry_avatar", "entry_id", "avatar"),)
 
 
 class Favorite(Base):
