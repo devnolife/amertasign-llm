@@ -53,3 +53,17 @@ def init_db() -> None:
         connection.execute(
             text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_id ON users (google_id)")
         )
+
+    # Migrasi ringan tabel sign_media (aset peraga per avatar). create_all di
+    # atas sudah membuat tabel baru; blok ini melengkapi kolom bila tabel lama
+    # dibuat oleh versi sebelumnya tanpa kolom versi/fingerprint.
+    media_columns = {column["name"] for column in inspect(engine).get_columns("sign_media")}
+    with engine.begin() as connection:
+        if "version" not in media_columns:
+            connection.execute(
+                text("ALTER TABLE sign_media ADD COLUMN version VARCHAR(40) DEFAULT ''")
+            )
+        if "src_fingerprint" not in media_columns:
+            connection.execute(
+                text("ALTER TABLE sign_media ADD COLUMN src_fingerprint VARCHAR(64) DEFAULT ''")
+            )

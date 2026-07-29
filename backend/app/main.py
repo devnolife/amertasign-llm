@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from app.config import settings
 from app.mobile.db import init_db
@@ -63,7 +64,25 @@ app.include_router(mobile_users.router)
 # backend tetap bisa start sebelum proses build media pertama.
 sign_media_dir = settings.data_dir / "public" / "sign_media"
 sign_media_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/api/v1/media", StaticFiles(directory=sign_media_dir), name="sign-media")
+
+
+class ImmutableStaticFiles(StaticFiles):
+    """StaticFiles + Cache-Control immutable.
+
+    Aset media memakai URL berversi (?v=<hash>), jadi konten pada satu URL tidak
+    pernah berubah dan aman di-cache setahun tanpa revalidasi. Header ikut pada
+    respons 200, 206 (Range), dan 304.
+    """
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
+app.mount(
+    "/api/v1/media", ImmutableStaticFiles(directory=sign_media_dir), name="sign-media"
+)
 
 
 @app.get("/")

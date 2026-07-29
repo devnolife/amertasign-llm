@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.mobile.db import SessionLocal, init_db  # noqa: E402
 from app.mobile.models import DictionaryEntry  # noqa: E402
+from app.mobile.sign_media import sync_sign_media_dictionary  # noqa: E402
 
 MOCKDATA_PATH = (
     Path(__file__).resolve().parents[2] / "amertasign" / "constants" / "MockData.ts"
@@ -66,6 +67,11 @@ def main() -> None:
         db.commit()
 
     print(f"Selesai: {created} entri baru, total sumber {len(entries)} entri.")
+
+    # Lengkapi tabel sign_media (avatar, durasi ffprobe, URL berversi) dari
+    # file yang ada di data/public/sign_media.
+    synced = sync_sign_media_dictionary()
+    print(f"Sinkronisasi media per avatar: {synced} entri diperbarui.")
 
 
 if __name__ == "__main__":
