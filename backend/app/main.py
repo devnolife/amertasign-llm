@@ -1,10 +1,14 @@
 """Entry point FastAPI untuk amertasign-llm backend."""
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 
 from app.config import settings
@@ -24,17 +28,61 @@ from app.routers import (
     train,
 )
 
+logger = logging.getLogger("amertasign")
+
 app = FastAPI(title=settings.app_name, debug=settings.debug)
 init_db()
 if settings.auto_sync_sign_media:
     sync_sign_media_dictionary()
 
 
+def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"success": False, "error": {"code": code, "message": message}},
+    )
+
+
 @app.exception_handler(ApiError)
 async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"success": False, "error": {"code": exc.code, "message": exc.message}},
+    return _error_json(exc.status_code, exc.code, exc.message)
+
+
+# Kode error stabil per status HTTP supaya mobile selalu menerima envelope
+# JSON { success, error: { code, message } } — juga untuk error framework.
+_HTTP_ERROR_CODES = {
+    401: ("UNAUTHORIZED", "Sesi berakhir. Silakan masuk kembali."),
+    403: ("FORBIDDEN", "Kamu tidak punya akses untuk tindakan ini."),
+    404: ("NOT_FOUND", "Data yang diminta tidak ditemukan."),
+    405: ("METHOD_NOT_ALLOWED", "Metode permintaan tidak didukung."),
+    413: ("FILE_TOO_LARGE", "Berkas terlalu besar."),
+    429: ("RATE_LIMITED", "Terlalu banyak permintaan. Coba lagi sebentar lagi."),
+}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    code, message = _HTTP_ERROR_CODES.get(
+        exc.status_code, ("HTTP_ERROR", "Permintaan tidak dapat diproses.")
+    )
+    if isinstance(exc.detail, str) and exc.detail and exc.status_code not in _HTTP_ERROR_CODES:
+        message = exc.detail
+    return _error_json(exc.status_code, code, message)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    return _error_json(
+        422, "VALIDATION_ERROR", "Data yang dikirim tidak valid. Periksa kembali isian kamu."
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Jangan bocorkan detail teknis ke klien; cukup catat di log server.
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return _error_json(
+        500, "INTERNAL_ERROR", "Terjadi gangguan pada server. Silakan coba lagi."
     )
 
 

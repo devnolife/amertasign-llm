@@ -50,6 +50,22 @@ class Settings(BaseSettings):
     google_client_ids: str = ""  # beberapa ID dipisahkan koma
     google_client_secret: str = ""
     public_base_url: str = ""
+
+    # SMTP untuk email OTP reset password. Kosong = email tidak terkirim,
+    # endpoint tetap membalas sukses generik (anti user-enumeration) dan server
+    # mencatat peringatan TANPA menulis OTP ke log.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "AmertaSign <no-reply@amertasign.lab-if.tech>"
+    smtp_starttls: bool = True
+
+    # Kebijakan reset password (bagian 1 kontrak mobile)
+    password_reset_otp_minutes: int = 10
+    password_reset_token_minutes: int = 15
+    password_reset_max_attempts: int = 5
+
     auto_sync_sign_media: bool = True
     # Durasi tahan (ms) yang disarankan untuk unit bergambar (ejaan huruf).
     sign_image_duration_ms: int = 1600

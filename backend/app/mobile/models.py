@@ -43,6 +43,26 @@ class User(Base):
     )
 
 
+class PasswordReset(Base):
+    """Permintaan reset password (OTP via email, lalu reset token sekali pakai).
+
+    OTP dan reset token TIDAK PERNAH disimpan mentah — hanya hash (HMAC-SHA256).
+    """
+
+    __tablename__ = "password_resets"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    otp_hash: Mapped[str] = mapped_column(String(64))
+    otp_expires_at: Mapped[float] = mapped_column(Float)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    otp_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    reset_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    reset_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[float] = mapped_column(Float, default=now_ts)
+
+
 class RefreshToken(Base):
     __tablename__ = "refresh_tokens"
 

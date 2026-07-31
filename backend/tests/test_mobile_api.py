@@ -134,10 +134,15 @@ def test_history_crud_and_scoping(client: TestClient) -> None:
     res = client.get("/api/v1/history", headers=auth_headers(b))
     assert res.json()["data"]["items"] == []
     item_id = body["items"][0]["id"]
-    assert client.delete(f"/api/v1/history/{item_id}", headers=auth_headers(b)).status_code == 404
+    # DELETE idempoten: milik orang lain / sudah hilang tetap 200 tanpa bocor info.
+    assert client.delete(f"/api/v1/history/{item_id}", headers=auth_headers(b)).status_code == 200
+    res = client.get("/api/v1/history?limit=10", headers=auth_headers(a))
+    assert len(res.json()["data"]["items"]) == 3  # item A tidak terhapus oleh B
 
-    # A hapus satu lalu semua
+    # A hapus satu (dua kali → tetap 200) lalu semua (dua kali → tetap 200)
     assert client.delete(f"/api/v1/history/{item_id}", headers=auth_headers(a)).status_code == 200
+    assert client.delete(f"/api/v1/history/{item_id}", headers=auth_headers(a)).status_code == 200
+    assert client.delete("/api/v1/history", headers=auth_headers(a)).status_code == 200
     assert client.delete("/api/v1/history", headers=auth_headers(a)).status_code == 200
     res = client.get("/api/v1/history", headers=auth_headers(a))
     assert res.json()["data"]["items"] == []
@@ -215,7 +220,17 @@ def test_profile_update_and_password(client: TestClient) -> None:
     assert res.status_code == 200
 
 
-def test_email_profile_and_forgot_password(client: TestClient) -> None:
+def test_email_profile_and_password_reset_flow(client: TestClient, monkeypatch) -> None:
+    import app.mobile.deps as deps
+    import app.routers.mobile_auth as auth_router
+
+    sent: dict[str, str] = {}
+    monkeypatch.setattr(
+        auth_router,
+        "send_password_reset_otp",
+        lambda email, otp, ttl: sent.update(email=email, otp=otp) or True,
+    )
+
     res = client.post(
         "/api/v1/auth/register",
         json={"username": "sari", "password": "rahasia1", "email": "sari@example.com"},
@@ -233,24 +248,125 @@ def test_email_profile_and_forgot_password(client: TestClient) -> None:
     assert res.status_code == 200
     assert res.json()["data"]["user"]["username"] == "sari.baru"
 
+    # Flow lama yang tidak aman harus sudah hilang.
+    deps._attempts.clear()
     res = client.post(
         "/api/v1/auth/forgot-password",
-        json={
-            "username": "sari.baru",
-            "email": "baru@example.com",
-            "newPassword": "passwordbaru",
-        },
+        json={"username": "sari.baru", "email": "baru@example.com", "newPassword": "bajak123"},
+    )
+    assert res.status_code == 404
+    assert res.json()["success"] is False
+
+    # 1) Request: selalu sukses generik, termasuk identifier tak dikenal.
+    res = client.post("/api/v1/auth/password-reset/request", json={"identifier": "tidak.ada"})
+    assert res.status_code == 200 and res.json()["data"]["requested"] is True
+    assert "otp" not in sent
+
+    deps._attempts.clear()
+    res = client.post("/api/v1/auth/password-reset/request", json={"identifier": "baru@example.com"})
+    assert res.status_code == 200
+    assert sent["email"] == "baru@example.com" and len(sent["otp"]) == 6
+
+    # Rate limit per identifier: permintaan kedua < 60 dtk tidak mengirim OTP baru.
+    deps._attempts.clear()
+    otp_pertama = sent["otp"]
+    res = client.post("/api/v1/auth/password-reset/request", json={"identifier": "baru@example.com"})
+    assert res.status_code == 200 and sent["otp"] == otp_pertama
+
+    # 2) Verify: OTP salah dihitung, OTP benar menghasilkan resetToken.
+    deps._attempts.clear()
+    res = client.post(
+        "/api/v1/auth/password-reset/verify",
+        json={"identifier": "baru@example.com", "otp": "000000" if sent["otp"] != "000000" else "111111"},
+    )
+    assert res.status_code == 400
+    assert res.json()["error"]["code"] == "INVALID_OTP"
+
+    deps._attempts.clear()
+    res = client.post(
+        "/api/v1/auth/password-reset/verify",
+        json={"identifier": "baru@example.com", "otp": sent["otp"]},
     )
     assert res.status_code == 200
+    reset_token = res.json()["data"]["resetToken"]
+
+    # 3) Confirm: password diganti, semua refresh token lama dicabut.
+    deps._attempts.clear()
+    res = client.post(
+        "/api/v1/auth/password-reset/confirm",
+        json={"resetToken": reset_token, "newPassword": "passwordbaru"},
+    )
+    assert res.status_code == 200 and res.json()["data"]["changed"] is True
+
+    deps._attempts.clear()
+    res = client.post("/api/v1/auth/refresh", json={"refreshToken": data["refreshToken"]})
+    assert res.status_code == 401  # sesi lama dicabut
+
+    deps._attempts.clear()
     assert client.post(
         "/api/v1/auth/login",
         json={"username": "sari.baru", "password": "passwordbaru"},
     ).status_code == 200
 
+    # Token reset sekali pakai.
+    deps._attempts.clear()
+    res = client.post(
+        "/api/v1/auth/password-reset/confirm",
+        json={"resetToken": reset_token, "newPassword": "lainnya1"},
+    )
+    assert res.status_code == 400
+    assert res.json()["error"]["code"] == "INVALID_RESET_TOKEN"
+
     # Konfigurasi OAuth sengaja kosong pada test.
     res = client.get("/api/v1/auth/google/start?returnUrl=amertasign%3A%2F%2Fgoogle-auth")
     assert res.status_code == 503
     assert res.json()["error"]["code"] == "GOOGLE_NOT_CONFIGURED"
+
+
+def test_avatar_upload_and_delete_account(client: TestClient) -> None:
+    data = register(client, "riri")
+
+    # Envelope JSON untuk error validasi bawaan FastAPI.
+    res = client.post("/api/v1/history", json={}, headers=auth_headers(data))
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    res = client.patch(
+        "/api/v1/users/me/avatar",
+        files={"avatar": ("foto.png", png, "image/png")},
+        headers=auth_headers(data),
+    )
+    assert res.status_code == 200, res.text
+    avatar_url = res.json()["data"]["user"]["avatarUrl"]
+    assert avatar_url.startswith("/api/v1/media/avatars/")
+
+    res = client.patch(
+        "/api/v1/users/me/avatar",
+        files={"avatar": ("virus.exe", b"MZ", "application/x-msdownload")},
+        headers=auth_headers(data),
+    )
+    assert res.status_code == 415
+    assert res.json()["error"]["code"] == "UNSUPPORTED_MEDIA"
+
+    # Hapus akun: wajib konfirmasi password untuk akun lokal.
+    res = client.request(
+        "DELETE", "/api/v1/users/me", json={"password": "salah!"}, headers=auth_headers(data)
+    )
+    assert res.status_code == 401
+    res = client.request(
+        "DELETE", "/api/v1/users/me", json={"password": "rahasia1"}, headers=auth_headers(data)
+    )
+    assert res.status_code == 200 and res.json()["data"]["deleted"] is True
+
+    # Akun benar-benar hilang: token tidak berlaku, login gagal.
+    assert client.get("/api/v1/auth/me", headers=auth_headers(data)).status_code == 401
+    import app.mobile.deps as deps
+
+    deps._attempts.clear()
+    assert client.post(
+        "/api/v1/auth/login", json={"username": "riri", "password": "rahasia1"}
+    ).status_code == 401
 
 
 def _seed_translate_entries(with_video_media: bool = True) -> None:

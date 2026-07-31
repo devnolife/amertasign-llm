@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import defaultdict, deque
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -14,12 +15,17 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.mobile.deps import ApiError, get_current_user, get_db, ok, rate_limit_auth
-from app.mobile.models import RefreshToken, User
+from app.mobile.mailer import send_password_reset_otp
+from app.mobile.models import PasswordReset, RefreshToken, User
 from app.mobile.security import (
     create_access_token,
+    hash_otp_or_token,
     hash_password,
+    new_otp,
     new_refresh_token,
+    new_reset_token,
     refresh_token_expiry,
+    verify_otp_or_token,
     verify_password,
 )
 from app.mobile.serializers import user_to_dict
@@ -41,9 +47,17 @@ class RefreshRequest(BaseModel):
     refreshToken: str
 
 
-class ForgotPasswordRequest(BaseModel):
-    username: str
-    email: str
+class PasswordResetRequestBody(BaseModel):
+    identifier: str
+
+
+class PasswordResetVerifyBody(BaseModel):
+    identifier: str
+    otp: str
+
+
+class PasswordResetConfirmBody(BaseModel):
+    resetToken: str
     newPassword: str
 
 
@@ -124,19 +138,139 @@ def me(user: User = Depends(get_current_user)) -> dict:
     return ok({"user": user_to_dict(user)})
 
 
-@router.post("/forgot-password", dependencies=[Depends(rate_limit_auth)])
-def forgot_password(body: ForgotPasswordRequest, db: Session = Depends(get_db)) -> dict:
-    username = body.username.strip().lower()
-    email = body.email.strip().lower()
+# --- Reset password 3 tahap (request OTP -> verify -> confirm) ---
+# Flow lama /forgot-password (ganti password hanya dengan username+email)
+# dihapus karena rawan pembajakan akun — permintaan tim mobile.
+
+_GENERIC_RESET_MESSAGE = (
+    "Bila akun terdaftar, kode verifikasi telah dikirim ke email kamu."
+)
+
+# Rate limit per identifier (in-memory per worker): 1 permintaan/60 dtk,
+# maks 5/jam. Batas per-IP ditangani rate_limit_auth + nginx.
+_reset_requests: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _reset_request_allowed(identifier: str) -> bool:
+    now = time.time()
+    q = _reset_requests[identifier]
+    while q and now - q[0] > 3600.0:
+        q.popleft()
+    if q and now - q[-1] < 60.0:
+        return False
+    if len(q) >= 5:
+        return False
+    q.append(now)
+    return True
+
+
+def _find_user_by_identifier(db: Session, identifier: str) -> User | None:
+    value = identifier.strip().lower()
+    if not value:
+        return None
+    if "@" in value:
+        return db.scalar(select(User).where(User.email == value))
+    return db.scalar(select(User).where(User.username == value))
+
+
+@router.post("/password-reset/request", dependencies=[Depends(rate_limit_auth)])
+def password_reset_request(body: PasswordResetRequestBody, db: Session = Depends(get_db)) -> dict:
+    identifier = body.identifier.strip().lower()
+    # Selalu balas sukses generik agar keberadaan akun tidak bocor.
+    if not identifier or not _reset_request_allowed(identifier):
+        return ok({"requested": True, "message": _GENERIC_RESET_MESSAGE})
+
+    user = _find_user_by_identifier(db, identifier)
+    if user and user.email:
+        now = time.time()
+        # Satu permintaan aktif per user: matikan permintaan lama.
+        db.execute(
+            update(PasswordReset)
+            .where(PasswordReset.user_id == user.id, PasswordReset.used.is_(False))
+            .values(used=True)
+        )
+        otp = new_otp()
+        db.add(
+            PasswordReset(
+                user_id=user.id,
+                otp_hash=hash_otp_or_token(otp),
+                otp_expires_at=now + settings.password_reset_otp_minutes * 60,
+            )
+        )
+        db.commit()
+        send_password_reset_otp(user.email, otp, settings.password_reset_otp_minutes)
+    return ok({"requested": True, "message": _GENERIC_RESET_MESSAGE})
+
+
+@router.post("/password-reset/verify", dependencies=[Depends(rate_limit_auth)])
+def password_reset_verify(body: PasswordResetVerifyBody, db: Session = Depends(get_db)) -> dict:
+    invalid = ApiError(400, "INVALID_OTP", "Kode verifikasi salah atau kedaluwarsa.")
+    user = _find_user_by_identifier(db, body.identifier)
+    if not user:
+        raise invalid
+    now = time.time()
+    record = db.scalar(
+        select(PasswordReset)
+        .where(
+            PasswordReset.user_id == user.id,
+            PasswordReset.used.is_(False),
+            PasswordReset.otp_verified.is_(False),
+            PasswordReset.otp_expires_at > now,
+        )
+        .order_by(PasswordReset.created_at.desc())
+    )
+    if not record:
+        raise invalid
+    if record.attempts >= settings.password_reset_max_attempts:
+        record.used = True
+        db.commit()
+        raise ApiError(
+            429,
+            "TOO_MANY_ATTEMPTS",
+            "Terlalu banyak percobaan salah. Minta kode baru beberapa saat lagi.",
+        )
+    if not verify_otp_or_token(body.otp.strip(), record.otp_hash):
+        record.attempts += 1
+        db.commit()
+        raise invalid
+
+    reset_token = new_reset_token()
+    record.otp_verified = True
+    record.reset_token_hash = hash_otp_or_token(reset_token)
+    record.reset_expires_at = now + settings.password_reset_token_minutes * 60
+    db.commit()
+    return ok(
+        {
+            "resetToken": reset_token,
+            "expiresInMinutes": settings.password_reset_token_minutes,
+        }
+    )
+
+
+@router.post("/password-reset/confirm", dependencies=[Depends(rate_limit_auth)])
+def password_reset_confirm(body: PasswordResetConfirmBody, db: Session = Depends(get_db)) -> dict:
     if len(body.newPassword) < 6:
         raise ApiError(400, "INVALID_PASSWORD", "Password baru minimal 6 karakter.")
-    user = db.scalar(
-        select(User).where(User.username == username, User.email == email)
+    now = time.time()
+    record = db.scalar(
+        select(PasswordReset).where(
+            PasswordReset.reset_token_hash == hash_otp_or_token(body.resetToken.strip()),
+            PasswordReset.used.is_(False),
+            PasswordReset.otp_verified.is_(True),
+        )
     )
+    if not record or not record.reset_expires_at or record.reset_expires_at < now:
+        raise ApiError(400, "INVALID_RESET_TOKEN", "Token reset tidak valid atau kedaluwarsa.")
+
+    user = db.get(User, record.user_id)
     if not user:
-        raise ApiError(404, "ACCOUNT_NOT_FOUND", "Username dan email tidak cocok.")
+        raise ApiError(400, "INVALID_RESET_TOKEN", "Token reset tidak valid atau kedaluwarsa.")
     user.password_hash = hash_password(body.newPassword)
-    db.add(user)
+    record.used = True
+    # Revoke semua sesi lama: seluruh refresh token user dicabut.
+    db.execute(
+        update(RefreshToken).where(RefreshToken.user_id == user.id).values(revoked=True)
+    )
     db.commit()
     return ok({"changed": True})
 

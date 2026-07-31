@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.mobile.deps import ApiError, get_current_user, get_db, ok
+from app.mobile.deps import get_current_user, get_db, ok
 from app.mobile.models import TranslationHistory, User
 from app.mobile.serializers import history_to_dict
 
@@ -74,11 +74,12 @@ def delete_history_item(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    # Idempoten: klien mobile boleh mengirim DELETE lebih dari sekali (fitur
+    # "Urungkan"); item yang sudah hilang / bukan milik user tetap dibalas 200.
     item = db.get(TranslationHistory, item_id)
-    if not item or item.user_id != user.id:
-        raise ApiError(404, "NOT_FOUND", "Riwayat tidak ditemukan.")
-    db.delete(item)
-    db.commit()
+    if item and item.user_id == user.id:
+        db.delete(item)
+        db.commit()
     return ok({"deleted": True})
 
 

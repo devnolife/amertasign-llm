@@ -1,6 +1,8 @@
 """Keamanan: hash password (bcrypt) & token JWT untuk API mobile."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 import time
 
@@ -48,6 +50,26 @@ def decode_access_token(token: str) -> str | None:
 
 def new_refresh_token() -> str:
     return secrets.token_urlsafe(48)
+
+
+def new_otp() -> str:
+    """OTP 6 digit untuk reset password."""
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def new_reset_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def hash_otp_or_token(value: str) -> str:
+    """HMAC-SHA256 (kunci = JWT secret); OTP/reset token tidak disimpan mentah."""
+    return hmac.new(
+        settings.jwt_secret.encode("utf-8"), value.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def verify_otp_or_token(value: str, value_hash: str) -> bool:
+    return hmac.compare_digest(hash_otp_or_token(value), value_hash)
 
 
 def refresh_token_expiry() -> float:

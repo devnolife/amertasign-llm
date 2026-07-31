@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Callable, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
@@ -53,6 +55,57 @@ class TextToSignRequest(BaseModel):
 
 UploadedMedia = Annotated[UploadFile, File(description="Gambar atau video isyarat")]
 RecognitionStage = Annotated[Literal["abjad", "kata", "auto"], Form()]
+
+# Batasan upload & pemrosesan AI (bagian 3 kontrak mobile).
+_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
+_MAX_VIDEO_SECONDS = 15.0
+_IMAGE_TIMEOUT_SECONDS = 45.0  # mobile menunggu 60 dtk untuk gambar
+_VIDEO_TIMEOUT_SECONDS = 100.0  # mobile menunggu 120 dtk untuk video
+_ALLOWED_MIME = {
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/bmp",
+    "video/mp4",
+    "video/quicktime",
+    "video/x-msvideo",
+    "video/x-matroska",
+    "video/webm",
+}
+_RECOGNITION_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sign-reco")
+
+
+def _run_recognition(task: Callable[[], RecognitionResult], timeout_s: float) -> RecognitionResult:
+    """Jalankan pengenalan dengan batas waktu agar request tidak menggantung."""
+    future = _RECOGNITION_POOL.submit(task)
+    try:
+        return future.result(timeout=timeout_s)
+    except FuturesTimeout:
+        future.cancel()
+        raise ApiError(
+            504,
+            "PROCESSING_TIMEOUT",
+            "Analisis isyarat memakan waktu terlalu lama. Silakan coba lagi.",
+        ) from None
+
+
+def _video_duration_seconds(path: Path) -> float | None:
+    """Durasi video via metadata; None bila tidak bisa ditentukan (fail-open)."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    capture = cv2.VideoCapture(str(path))
+    try:
+        if not capture.isOpened():
+            return None
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        frames = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        if fps <= 0 or frames <= 0:
+            return None
+        return frames / fps
+    finally:
+        capture.release()
 
 
 def _absolute_url(request: Request, value: str) -> str:
@@ -524,12 +577,14 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
     allowed = image_extensions | video_extensions
     if suffix not in allowed:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Gunakan gambar JPG/PNG atau video MP4/MOV.")
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type and content_type != "application/octet-stream" and content_type not in _ALLOWED_MIME:
+        raise ApiError(415, "UNSUPPORTED_MEDIA", "Format media tidak didukung. Gunakan JPG/PNG atau MP4.")
     if stage == "abjad" and suffix not in image_extensions:
         raise ApiError(400, "STAGE_MEDIA_MISMATCH", "Mode abjad membutuhkan gambar.")
     if stage == "kata" and suffix not in video_extensions:
         raise ApiError(400, "STAGE_MEDIA_MISMATCH", "Mode kata membutuhkan video.")
 
-    max_bytes = 40 * 1024 * 1024
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
@@ -537,27 +592,44 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
             total = 0
             while chunk := file.file.read(1024 * 1024):
                 total += len(chunk)
-                if total > max_bytes:
-                    raise ApiError(413, "MEDIA_TOO_LARGE", "Ukuran media maksimal 40 MB.")
+                if total > _MAX_UPLOAD_BYTES:
+                    raise ApiError(413, "FILE_TOO_LARGE", "Ukuran berkas maksimal 40 MB.")
                 temp.write(chunk)
 
+        if suffix in video_extensions:
+            duration = _video_duration_seconds(temp_path)
+            if duration is not None and duration > _MAX_VIDEO_SECONDS + 0.5:
+                raise ApiError(400, "VIDEO_TOO_LONG", "Durasi video maksimal 15 detik.")
+
+        media_path = temp_path
         if suffix in image_extensions:
             # stage "abjad" atau "auto" dengan gambar: cukup model abjad.
-            result = _predict_image_frame(temp_path, stage)
-        elif stage == "auto":
-            result = _auto_video_result(temp_path)
-        else:
-            frames = video_hands(temp_path)
-            result = predict_sequence(
-                SequencePayload(mode="BISINDO", stage="kata", frames=frames)
+            result = _run_recognition(
+                lambda: _predict_image_frame(media_path, stage), _IMAGE_TIMEOUT_SECONDS
             )
+        elif stage == "auto":
+            result = _run_recognition(
+                lambda: _auto_video_result(media_path), _VIDEO_TIMEOUT_SECONDS
+            )
+        else:
+            def _recognize_word() -> RecognitionResult:
+                frames = video_hands(media_path)
+                return predict_sequence(
+                    SequencePayload(mode="BISINDO", stage="kata", frames=frames)
+                )
+
+            result = _run_recognition(_recognize_word, _VIDEO_TIMEOUT_SECONDS)
         return ok(result.model_dump())
     except ApiError:
         raise
     except ValueError as exc:
-        raise ApiError(400, "INVALID_MEDIA", str(exc)) from exc
+        raise ApiError(
+            415, "UNSUPPORTED_MEDIA", "Media tidak dapat dibaca. Gunakan gambar JPG/PNG atau video MP4."
+        ) from exc
     except RuntimeError as exc:
-        raise ApiError(503, "RECOGNITION_UNAVAILABLE", str(exc)) from exc
+        raise ApiError(
+            503, "AI_PROCESSING_FAILED", "Isyarat gagal dianalisis. Silakan coba lagi nanti."
+        ) from exc
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
