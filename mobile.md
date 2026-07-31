@@ -89,6 +89,12 @@ Base URL disarankan: `/api/v1`. Format response konsisten:
 | POST | `/auth/refresh` | `{ refreshToken }` | `{ accessToken }` | |
 | POST | `/auth/logout` | — (Bearer) | `{ success }` | Invalidasi refresh token |
 | GET | `/auth/me` | — (Bearer) | `{ user }` | Dipanggil saat app start (restore sesi) |
+| POST | `/auth/password-reset/request` | `{ identifier }` | `{ requested, message }` | `identifier` = username **atau** email. Selalu sukses generik (anti user-enumeration). OTP 6 digit dikirim ke email terdaftar; rate limit 1×/60 dtk, maks 5/jam per identifier |
+| POST | `/auth/password-reset/verify` | `{ identifier, otp }` | `{ resetToken, expiresInMinutes }` | Maks 5 percobaan salah per OTP; OTP berlaku 10 menit |
+| POST | `/auth/password-reset/confirm` | `{ resetToken, newPassword }` | `{ changed }` | Token sekali pakai, berlaku 15 menit; semua refresh token user dicabut |
+
+> **`POST /auth/forgot-password` (lama) telah DIHAPUS** — flow ganti password
+> langsung via username+email rawan pembajakan akun. Gunakan flow 3 tahap di atas.
 
 > **Mode tamu tidak butuh endpoint** — ditangani sepenuhnya di client (tidak ada data yang disimpan).
 
@@ -98,8 +104,8 @@ Base URL disarankan: `/api/v1`. Format response konsisten:
 |---|---|---|---|
 | GET | `/history` | `?limit=50&cursor=...&kind=isyarat-ke-teks` | `{ items: TranslationHistoryItem[], nextCursor }` |
 | POST | `/history` | `{ kind, text, signLanguageType }` | `{ item: TranslationHistoryItem }` |
-| DELETE | `/history/:id` | — | `{ success }` |
-| DELETE | `/history` | — | `{ success }` (hapus semua) |
+| DELETE | `/history/:id` | — | `{ success }` (idempoten: item tak ada → tetap 200) |
+| DELETE | `/history` | — | `{ success }` (hapus semua, idempoten) |
 
 Aturan: user hanya bisa akses riwayat miliknya (scope by user ID dari token). Request tanpa token valid → `401`.
 
@@ -205,8 +211,11 @@ Error (envelope tetap):
 | Kode | Kondisi |
 |---|---|
 | `STAGE_MEDIA_MISMATCH` (400) | abjad+video atau kata+gambar |
-| `UNSUPPORTED_MEDIA` (415) | ekstensi bukan gambar/video yang didukung |
-| `MEDIA_TOO_LARGE` (413) | berkas > 40 MB |
+| `UNSUPPORTED_MEDIA` (415) | ekstensi/MIME bukan gambar/video yang didukung, atau media tidak terbaca |
+| `FILE_TOO_LARGE` (413) | berkas > 40 MB |
+| `VIDEO_TOO_LONG` (400) | durasi video > 15 detik |
+| `PROCESSING_TIMEOUT` (504) | analisis AI melebihi batas waktu (gambar 45 dtk, video 100 dtk) |
+| `AI_PROCESSING_FAILED` (503) | model/pipeline AI gagal menganalisis isyarat |
 
 > Catatan: model video belum memiliki kelas huruf (dataset `Dataset/Video/Huruf`
 > belum tersedia di server). Pada `stage="auto"`, deteksi huruf dari video
@@ -302,7 +311,9 @@ yang datanya belum siap. Response `200`:
 | Method | Path | Body | Response |
 |---|---|---|---|
 | PATCH | `/users/me` | `{ name?, avatarUrl?, preferredSignLanguage? }` | `{ user }` |
+| PATCH | `/users/me/avatar` | multipart/form-data field `avatar` (JPG/PNG/WebP, maks 5 MB) | `{ user }` (avatarUrl = path relatif `/api/v1/media/avatars/...`) |
 | PATCH | `/users/me/password` | `{ currentPassword, newPassword }` | `{ success }` |
+| DELETE | `/users/me` | `{ password }` (akun Google: tanpa body) | `{ deleted }` — hapus akun + riwayat + favorit + sesi + avatar |
 
 ---
 
