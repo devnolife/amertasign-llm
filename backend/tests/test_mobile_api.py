@@ -263,12 +263,14 @@ def test_email_profile_and_password_reset_flow(client: TestClient, monkeypatch) 
     assert "otp" not in sent
 
     deps._attempts.clear()
+    auth_router._reset_requests.pop("ip:testclient", None)  # limiter per-IP 1/60 dtk
     res = client.post("/api/v1/auth/password-reset/request", json={"identifier": "baru@example.com"})
     assert res.status_code == 200
     assert sent["email"] == "baru@example.com" and len(sent["otp"]) == 6
 
     # Rate limit per identifier: permintaan kedua < 60 dtk tidak mengirim OTP baru.
     deps._attempts.clear()
+    auth_router._reset_requests.pop("ip:testclient", None)
     otp_pertama = sent["otp"]
     res = client.post("/api/v1/auth/password-reset/request", json={"identifier": "baru@example.com"})
     assert res.status_code == 200 and sent["otp"] == otp_pertama

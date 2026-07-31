@@ -146,14 +146,15 @@ _GENERIC_RESET_MESSAGE = (
     "Bila akun terdaftar, kode verifikasi telah dikirim ke email kamu."
 )
 
-# Rate limit per identifier (in-memory per worker): 1 permintaan/60 dtk,
-# maks 5/jam. Batas per-IP ditangani rate_limit_auth + nginx.
+# Rate limit permintaan reset (in-memory per worker): 1 permintaan/60 dtk,
+# maks 5/jam — berlaku per identifier DAN per IP (kunci diberi prefiks).
+# Batas dasar per-IP lain tetap lewat rate_limit_auth + nginx.
 _reset_requests: dict[str, deque[float]] = defaultdict(deque)
 
 
-def _reset_request_allowed(identifier: str) -> bool:
+def _reset_request_allowed(key: str) -> bool:
     now = time.time()
-    q = _reset_requests[identifier]
+    q = _reset_requests[key]
     while q and now - q[0] > 3600.0:
         q.popleft()
     if q and now - q[-1] < 60.0:
@@ -174,10 +175,18 @@ def _find_user_by_identifier(db: Session, identifier: str) -> User | None:
 
 
 @router.post("/password-reset/request", dependencies=[Depends(rate_limit_auth)])
-def password_reset_request(body: PasswordResetRequestBody, db: Session = Depends(get_db)) -> dict:
+def password_reset_request(
+    body: PasswordResetRequestBody, request: Request, db: Session = Depends(get_db)
+) -> dict:
     identifier = body.identifier.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
     # Selalu balas sukses generik agar keberadaan akun tidak bocor.
-    if not identifier or not _reset_request_allowed(identifier):
+    allowed = (
+        bool(identifier)
+        and _reset_request_allowed(f"id:{identifier}")
+        and _reset_request_allowed(f"ip:{client_ip}")
+    )
+    if not allowed:
         return ok({"requested": True, "message": _GENERIC_RESET_MESSAGE})
 
     user = _find_user_by_identifier(db, identifier)
