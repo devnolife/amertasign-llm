@@ -2,6 +2,12 @@
 
 Dua layanan: **backend** (FastAPI, port 8000) dan **frontend** (Next.js, port 3030).
 
+> Frontend berada di repo terpisah
+> [devnolife/amertasign-nextjs](https://github.com/devnolife/amertasign-nextjs).
+> Clone bersebelahan dengan repo ini (`../amertasign-nextjs`) sebelum deploy;
+> override lokasinya lewat env `FRONTEND_DIR` (skrip) atau `FRONTEND_CONTEXT`
+> (docker compose).
+
 ## Opsi 1 — Docker Compose (disarankan)
 
 ```bash
@@ -37,7 +43,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 # Frontend (terminal lain)
-cd frontend
+cd ../amertasign-nextjs
 pnpm install && pnpm build
 NEXT_PUBLIC_API_URL=http://localhost:8000 \
 NEXT_PUBLIC_WS_URL=ws://localhost:8000 \
@@ -72,5 +78,5 @@ Model `*.joblib` tersimpan di volume `amerta-models` dan dimuat otomatis.
 
 ```bash
 cd backend && pytest          # tes pipeline & API
-cd frontend && pnpm lint && pnpm build
+cd ../amertasign-nextjs && pnpm lint && pnpm build
 ```

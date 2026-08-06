@@ -4,7 +4,9 @@ set -e
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
-FRONTEND_DIR="$ROOT_DIR/frontend"
+# Frontend kini berada di repo terpisah (devnolife/amertasign-nextjs).
+# Override lewat env FRONTEND_DIR bila lokasinya berbeda.
+FRONTEND_DIR="${FRONTEND_DIR:-$ROOT_DIR/../amertasign-nextjs}"
 LOG_DIR="$ROOT_DIR/.dev-logs"
 mkdir -p "$LOG_DIR"
 

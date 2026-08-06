@@ -26,7 +26,6 @@ Browser (Next.js)                         Backend (FastAPI / Python)
 
 ```
 amertasign-llm/
-├── frontend/   # Next.js + TypeScript + Tailwind (webcam, MediaPipe, UI)
 ├── backend/    # FastAPI: recognize, collect, train, compose; ml/, llm/
 ├── ml/         # skrip training (abjad/kata), ingest dataset publik
 ├── data/       # (gitignored) rekaman + dataset publik
@@ -34,9 +33,17 @@ amertasign-llm/
 └── docs/       # kontrak API, skema landmark
 ```
 
+Frontend (Next.js + TypeScript + Tailwind — webcam, MediaPipe, UI) berada di
+repo terpisah: **[devnolife/amertasign-nextjs](https://github.com/devnolife/amertasign-nextjs)**.
+Skrip di sini mengharapkannya ter-clone bersebelahan (`../amertasign-nextjs`);
+override lewat env `FRONTEND_DIR`.
+
 ## Quick start
 
 ```bash
+# 0) Clone frontend bersebelahan (sekali saja)
+git clone git@github.com:devnolife/amertasign-nextjs.git ../amertasign-nextjs
+
 # 1) Install dependency (frontend + backend venv)
 ./scripts/setup.sh
 
@@ -106,7 +113,7 @@ Lihat `DEPLOYMENT.md` untuk detail (HTTPS/kamera, domain, LLM, model).
 
 ```bash
 cd backend && pytest               # tes pipeline fitur & API
-cd frontend && pnpm lint && pnpm build
+cd ../amertasign-nextjs && pnpm lint && pnpm build
 ```
 
 ## Status pengembangan

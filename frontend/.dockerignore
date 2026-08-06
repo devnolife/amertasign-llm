@@ -1,7 +1,0 @@
-node_modules
-.next
-.turbo
-.git
-.dev-logs
-npm-debug.log*
-README.md

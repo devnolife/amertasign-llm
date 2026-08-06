@@ -51,7 +51,9 @@ services:
 
   frontend:
     build:
-      context: ./frontend
+      # Frontend berada di repo terpisah (devnolife/amertasign-nextjs) yang
+      # di-clone bersebelahan dengan repo ini. Override lewat FRONTEND_CONTEXT.
+      context: ${FRONTEND_CONTEXT:-../amertasign-nextjs}
       args:
         # URL backend yang dipakai BROWSER (di-bake ke bundle saat build).
         # Untuk akses publik isi dengan URL tunnel backend di .env.
