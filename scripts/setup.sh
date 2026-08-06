@@ -5,7 +5,7 @@ set -e
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Frontend kini berada di repo terpisah (devnolife/amertasign-nextjs).
 # Override lewat env FRONTEND_DIR bila lokasinya berbeda.
-FRONTEND_DIR="${FRONTEND_DIR:-$ROOT_DIR/../amertasign-nextjs}"
+FRONTEND_DIR="${FRONTEND_DIR:-$ROOT_DIR/../web}"
 GREEN='\033[0;32m'; CYAN='\033[0;36m'; NC='\033[0m'
 log() { echo -e "${CYAN}[setup]${NC} $1"; }
 ok()  { echo -e "${GREEN}[ok]${NC} $1"; }

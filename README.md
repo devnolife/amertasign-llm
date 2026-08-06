@@ -35,14 +35,14 @@ amertasign-llm/
 
 Frontend (Next.js + TypeScript + Tailwind — webcam, MediaPipe, UI) berada di
 repo terpisah: **[devnolife/amertasign-nextjs](https://github.com/devnolife/amertasign-nextjs)**.
-Skrip di sini mengharapkannya ter-clone bersebelahan (`../amertasign-nextjs`);
+Skrip di sini mengharapkannya ter-clone bersebelahan (`../web`);
 override lewat env `FRONTEND_DIR`.
 
 ## Quick start
 
 ```bash
 # 0) Clone frontend bersebelahan (sekali saja)
-git clone git@github.com:devnolife/amertasign-nextjs.git ../amertasign-nextjs
+git clone git@github.com:devnolife/amertasign-nextjs.git ../web
 
 # 1) Install dependency (frontend + backend venv)
 ./scripts/setup.sh
@@ -113,7 +113,7 @@ Lihat `DEPLOYMENT.md` untuk detail (HTTPS/kamera, domain, LLM, model).
 
 ```bash
 cd backend && pytest               # tes pipeline fitur & API
-cd ../amertasign-nextjs && pnpm lint && pnpm build
+cd ../web && pnpm lint && pnpm build
 ```
 
 ## Status pengembangan

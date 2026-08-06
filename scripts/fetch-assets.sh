@@ -6,7 +6,7 @@
 set -e
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FRONTEND_DIR="${FRONTEND_DIR:-$ROOT_DIR/../amertasign-nextjs}"
+FRONTEND_DIR="${FRONTEND_DIR:-$ROOT_DIR/../web}"
 
 if [ ! -d "$FRONTEND_DIR" ]; then
   echo "[assets] Dilewati — frontend tidak ditemukan di $FRONTEND_DIR." >&2

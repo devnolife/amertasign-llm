@@ -25,7 +25,7 @@ Hasil acuan pada dataset ini: **511/520** gambar berhasil diekstrak landmark-nya
 (9 dilewati karena tangan tak terdeteksi), **26 kelas**, **val accuracy ~0.99**.
 
 > Ekstraksi memakai **MediaPipe Tasks HandLandmarker** (model
-> `../amertasign-nextjs/public/mediapipe/models/hand_landmarker.task`, di-setup
+> `../web/public/mediapipe/models/hand_landmarker.task`, di-setup
 > oleh `scripts/fetch-assets.sh`) — sama dengan ekstraksi di frontend.
 
 ### Sumber publik lain (unduh manual)
