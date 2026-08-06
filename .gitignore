@@ -47,6 +47,9 @@ drive-download-*.zip
 .idea/
 
 # ───── Artefak runtime ─────
+# DB mobile berisi data pengguna & refresh token; skema dibuat init_db()
+# dan kamus diisi backend/scripts/seed_dictionary.py.
+data/mobile.db
 data/mobile.db-shm
 data/mobile.db-wal
 *.apk
