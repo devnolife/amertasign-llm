@@ -51,5 +51,9 @@ data/mobile.db-shm
 data/mobile.db-wal
 *.apk
 
+# Salinan cadangan bertimestamp dari skrip maintenance (mis. .env.bak-20260726215537).
+# Berisi kredensial asli seperti AMERTASIGN_JWT_SECRET — jangan pernah di-commit.
+*.bak-*
+
 # repo terpisah (devnolife/amertasign)
 amertasign/
