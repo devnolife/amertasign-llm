@@ -131,6 +131,26 @@ def _augment(X: np.ndarray, y: list[str], times: int, sigma: float, n_blocks_dim
     return np.concatenate(parts, axis=0), labels
 
 
+def _hand_invariant_expand(X: np.ndarray, y: list[str]) -> tuple[np.ndarray, list[str]]:
+    """Perluas data statis (126,) dengan varian swap-slot & mirror agar model
+    invarian terhadap penukaran tangan Kiri/Kanan.
+
+    Alasan: pada live inference (webcam) MediaPipe kerap menukar label
+    handedness, dan user bisa memakai tangan kebalikan dari dataset —
+    semantik isyarat tidak berubah, jadi model tidak boleh sensitif.
+    Varian: (a) swap slot [L,R]; (b) mirror penuh (swap slot + negasi x).
+    """
+    n, d = X.shape
+    if d != 126:
+        return X, y
+    pts = X.reshape(n, 2, 21, 3)
+    swapped = pts[:, ::-1, :, :].reshape(n, d).astype(np.float32).copy()
+    mirrored = pts[:, ::-1, :, :].copy()
+    mirrored[..., 0] *= -1.0
+    mirrored = mirrored.reshape(n, d).astype(np.float32)
+    return np.concatenate([X, swapped, mirrored], axis=0), list(y) * 3
+
+
 def _temporal_split(X, y, ts, test_size, src=None):
     """Split train/val urut waktu per label agar tidak bocor antar sesi.
 
@@ -167,6 +187,12 @@ def main() -> int:
     ap.add_argument("--augment-times", type=int, default=3)
     ap.add_argument("--augment-sigma", type=float, default=0.01)
     ap.add_argument("--test-size", type=float, default=0.2)
+    ap.add_argument(
+        "--hand-invariant",
+        action="store_true",
+        help="tambah varian swap-slot & mirror (kategori statis) agar robust "
+        "terhadap penukaran tangan Kiri/Kanan saat live inference",
+    )
     args = ap.parse_args()
 
     if args.category == "kata":
@@ -182,6 +208,9 @@ def main() -> int:
         raise SystemExit("Data tidak cukup untuk training (butuh >=2 kelas & sampel).")
 
     X_train, X_val, y_train, y_val = _temporal_split(X, y, ts, args.test_size, src=src)
+    if args.hand_invariant and args.category != "kata":
+        X_train, y_train_list = _hand_invariant_expand(X_train, list(y_train))
+        y_train = y_train_list
     X_train_aug, y_train_aug = _augment(X_train, list(y_train), args.augment_times, args.augment_sigma, 63)
 
     clf = Pipeline(
