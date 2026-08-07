@@ -25,6 +25,7 @@ import joblib
 import numpy as np
 
 from app.config import settings
+from app.ml.hand_quality import clean_hands
 from app.ml.normalize import (
     frame_to_features,
     max_hands_for_mode,
@@ -89,7 +90,10 @@ def predict_frame(payload: FramePayload, top_k: int = 3) -> RecognitionResult:
         )
 
     max_hands = bundle.get("max_hands", max_hands_for_mode(payload.mode))
-    features = frame_to_features(payload.hands, max_hands=max_hands).reshape(1, -1)
+    # Landmark kiriman klien belum tentu bersih: buang tangan hantu &
+    # perbaiki handedness ganda (deteksi server sudah bersih dari sumbernya).
+    hands = clean_hands(list(payload.hands))
+    features = frame_to_features(hands, max_hands=max_hands).reshape(1, -1)
     return _predict_with_bundle(
         bundle, features, payload.mode, payload.stage, top_k
     )
@@ -127,7 +131,9 @@ def predict_frame_labels(
     indices: list[int] = []
     for i, hands in enumerate(frames):
         if hands:
-            features.append(frame_to_features(hands, max_hands=max_hands))
+            features.append(
+                frame_to_features(clean_hands(list(hands)), max_hands=max_hands)
+            )
             indices.append(i)
     if not features:
         return results
@@ -202,8 +208,9 @@ def predict_sequence(payload: SequencePayload, top_k: int = 3) -> RecognitionRes
 
     max_hands = bundle.get("max_hands", max_hands_for_mode(payload.mode))
     seq_len = bundle.get("seq_len", 16)
+    cleaned_frames = [clean_hands(list(frame)) for frame in payload.frames]
     features = sequence_feature_vector(
-        payload.frames, max_hands=max_hands, seq_len=seq_len
+        cleaned_frames, max_hands=max_hands, seq_len=seq_len
     ).reshape(1, -1)
     return _predict_with_bundle(
         bundle, features, payload.mode, payload.stage, top_k
