@@ -47,3 +47,26 @@ python scripts/train.py --category kata --seq-len 16
 `models_mp/hand_landmarker.task` (MediaPipe HandLandmarker) diperlukan di root
 proyek ini — unduh via `scripts/fetch-assets.sh` yang sudah ada di repo utama, atau
 dari MediaPipe model zoo.
+
+## Web test (uji model via browser)
+
+Uji model Huruf/Angka secara live dari browser (webcam) dengan inference di server:
+
+```bash
+pip install fastapi uvicorn python-multipart
+cd webtest
+uvicorn app:app --host 127.0.0.1 --port 8801 --workers 1
+```
+
+Bila server remote, buat SSH tunnel dari laptop lalu buka http://localhost:8801 :
+
+```bash
+ssh -N -L 8801:127.0.0.1:8801 user@server
+```
+
+Halaman menampilkan prediksi per frame + hasil yang dihaluskan (EMA lintas frame)
+untuk meredam kedip antar kelas mirip (mis. M<->N). Kamera browser hanya diizinkan
+pada `localhost`/HTTPS, sehingga tunnel diperlukan untuk server remote.
+
+`webtest/eval_mn.py` menghitung akurasi per kelas & confusion M/N pada val split
+(butuh data landmark hasil ingest di `data/landmarks/huruf`).
