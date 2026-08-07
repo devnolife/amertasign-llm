@@ -5,8 +5,7 @@ Pipeline & model BISINDO terpisah, dilatih dari dataset pribadi (~12GB):
 - **Huruf**: diambil dari **Gambar** (`Gambar/Huruf`, termasuk file `.HEIC`), ditambah
   frame statis dari **Video** (`Video/Huruf`, 10 frame/video) sebagai sampel tambahan.
 - **Angka**: diambil dari **Gambar** (`Gambar/Angka`, 1-19), ditambah frame statis dari
-  **Video** (`Video/Angka`, 10 frame/video) termasuk kelas tambahan yang hanya ada di
-  video (100, 1000, 10000, 1 Juta, 1 Milyar, 1 Triliun).
+  **Video** (`Video/Angka`, 10 frame/video, kelas 1-14).
 - **Kata**: diambil dari **Video** (`Video/Kata`), diproses sebagai urutan (sequence)
   landmark tangan (bukan frame statis) karena gestur dinamis.
 
@@ -18,7 +17,7 @@ MediaPipe tetap dicatat di log kegagalan namun tetap dihitung dalam laporan akhi
 | Kategori | Sumber | Kelas | Sampel | Train acc | Val acc |
 |---|---|---|---|---|---|
 | Huruf | Gambar + Video (frame statis) | 26 (A-Z) | 11.256 | 0.986 | 0.908 |
-| Angka | Gambar + Video (frame statis) | 25 | 1.283 | 1.000 | 0.953 |
+| Angka | Gambar + Video (frame statis) | 19 | 1.814 | 1.000 | 0.931 |
 | Kata  | Video (sequence) | 64 kata | 3.612 | 1.000 | 0.707 |
 
 > Update huruf: val acc sebelumnya (0.750) bias karena `_temporal_split` hanya
@@ -27,14 +26,11 @@ MediaPipe tetap dicatat di log kegagalan namun tetap dihitung dalam laporan akhi
 > training (gambar). Diperbaiki dengan stratifikasi split per (label, sumber)
 > di `scripts/train.py`, sehingga val set kini representatif dari kedua sumber.
 >
-> Update angka: ditambah 486 frame statis dari `Video/Angka` (sebelumnya cuma
-> 797 sampel gambar 19 kelas, val acc 1.000 -- indikasi data terlalu sedikit/
-> homogen, bukan model bagus). Sekarang 1.283 sampel, 25 kelas (+6 kelas angka
-> besar yang cuma ada di video: 100, 1000, 10000, 1 Juta, 1 Milyar, 1 Triliun).
-> Catatan: 6 kelas tambahan itu hanya dari 1 video/kelas (8-10 frame, sumber
-> tunggal) jadi belum terlalu teruji keragamannya -- perlu data lebih banyak
-> bila mau dipakai serius. Kata belum diubah -- masih memakai split lama,
-> menunggu retraining berikutnya.
+> Update angka (retrain kedua): dataset diperbarui -- pemilik dataset menghapus
+> beberapa video (kelas angka besar 100/1000/10000/1 Juta/1 Milyar/1 Triliun serta
+> video kelas 15-19 dihapus) dan menambah gambar baru per kelas 1-19. Sekarang
+> 1.814 sampel (1.434 gambar + 380 frame video), 19 kelas (1-19). Val acc 0.931.
+> Kata belum diubah -- masih memakai split lama, menunggu retraining berikutnya.
 
 Model tersimpan di `models/bisindo_{huruf,angka,kata}.joblib` (bundle joblib berisi
 `clf` (sklearn Pipeline: StandardScaler + MLPClassifier), daftar `labels`,
