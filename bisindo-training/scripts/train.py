@@ -54,10 +54,15 @@ def _load_manifest(category: str) -> list[dict]:
     return records
 
 
-def _collect_static(category: str) -> tuple[np.ndarray, list[str], list[float]]:
+def _record_source(rec: dict) -> str:
+    """Sumber sampel: 'video' bila diekstrak dari frame video, selain itu 'gambar'."""
+    return "video" if "source_video" in rec else "gambar"
+
+
+def _collect_static(category: str) -> tuple[np.ndarray, list[str], list[float], list[str]]:
     records = _load_manifest(category)
     out_dir = LANDMARKS_DIR / category
-    X, y, ts = [], [], []
+    X, y, ts, src = [], [], [], []
     for rec in records:
         arr = np.load(out_dir / rec["path"])
         if arr.ndim != 1:
@@ -65,15 +70,16 @@ def _collect_static(category: str) -> tuple[np.ndarray, list[str], list[float]]:
         X.append(arr)
         y.append(rec["label"])
         ts.append(rec.get("created_at", 0.0))
+        src.append(_record_source(rec))
     if not X:
-        return np.empty((0, FEATURE_DIM), dtype=np.float32), [], []
-    return np.stack(X), y, ts
+        return np.empty((0, FEATURE_DIM), dtype=np.float32), [], [], []
+    return np.stack(X), y, ts, src
 
 
-def _collect_sequence(category: str, seq_len: int) -> tuple[np.ndarray, list[str], list[float]]:
+def _collect_sequence(category: str, seq_len: int) -> tuple[np.ndarray, list[str], list[float], list[str]]:
     records = _load_manifest(category)
     out_dir = LANDMARKS_DIR / category
-    X, y, ts = [], [], []
+    X, y, ts, src = [], [], [], []
     for rec in records:
         arr = np.load(out_dir / rec["path"])
         if arr.ndim != 2:
@@ -81,9 +87,10 @@ def _collect_sequence(category: str, seq_len: int) -> tuple[np.ndarray, list[str
         X.append(resample_sequence(arr, seq_len).reshape(-1))
         y.append(rec["label"])
         ts.append(rec.get("created_at", 0.0))
+        src.append(_record_source(rec))
     if not X:
-        return np.empty((0, seq_len * FEATURE_DIM), dtype=np.float32), [], []
-    return np.stack(X), y, ts
+        return np.empty((0, seq_len * FEATURE_DIM), dtype=np.float32), [], [], []
+    return np.stack(X), y, ts, src
 
 
 def _augment(X: np.ndarray, y: list[str], times: int, sigma: float, n_blocks_dim: int) -> tuple[np.ndarray, list[str]]:
@@ -124,12 +131,23 @@ def _augment(X: np.ndarray, y: list[str], times: int, sigma: float, n_blocks_dim
     return np.concatenate(parts, axis=0), labels
 
 
-def _temporal_split(X, y, ts, test_size):
+def _temporal_split(X, y, ts, test_size, src=None):
+    """Split train/val urut waktu per label agar tidak bocor antar sesi.
+
+    Bila `src` diberikan (mis. 'gambar' vs 'video'), stratifikasi dilakukan
+    per (label, source) sehingga val set tetap merepresentasikan proporsi
+    tiap sumber -- mencegah val set didominasi satu sumber saja ketika
+    sumber yang berbeda di-ingest pada waktu yang jauh berbeda.
+    """
     y_arr = np.asarray(y)
     ts_arr = np.asarray(ts)
+    if src is None:
+        group_arr = y_arr
+    else:
+        group_arr = np.array([f"{lbl}\0{s}" for lbl, s in zip(y_arr, src)])
     train_idx, val_idx = [], []
-    for label in np.unique(y_arr):
-        idx = np.where(y_arr == label)[0]
+    for group in np.unique(group_arr):
+        idx = np.where(group_arr == group)[0]
         idx = idx[np.argsort(ts_arr[idx])]
         if len(idx) < 3:
             train_idx.extend(idx.tolist())
@@ -152,16 +170,18 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.category == "kata":
-        X, y, ts = _collect_sequence(args.category, args.seq_len)
+        X, y, ts, src = _collect_sequence(args.category, args.seq_len)
     else:
-        X, y, ts = _collect_static(args.category)
+        X, y, ts, src = _collect_static(args.category)
 
     n_classes = len(set(y))
-    print(f"Kategori={args.category} sampel={X.shape[0]} kelas={n_classes}")
+    n_gambar = sum(1 for s in src if s == "gambar")
+    n_video = sum(1 for s in src if s == "video")
+    print(f"Kategori={args.category} sampel={X.shape[0]} kelas={n_classes} (gambar={n_gambar} video={n_video})")
     if X.shape[0] < 2 or n_classes < 2:
         raise SystemExit("Data tidak cukup untuk training (butuh >=2 kelas & sampel).")
 
-    X_train, X_val, y_train, y_val = _temporal_split(X, y, ts, args.test_size)
+    X_train, X_val, y_train, y_val = _temporal_split(X, y, ts, args.test_size, src=src)
     X_train_aug, y_train_aug = _augment(X_train, list(y_train), args.augment_times, args.augment_sigma, 63)
 
     clf = Pipeline(

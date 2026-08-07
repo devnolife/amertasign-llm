@@ -15,9 +15,17 @@ MediaPipe tetap dicatat di log kegagalan namun tetap dihitung dalam laporan akhi
 
 | Kategori | Sumber | Kelas | Sampel | Train acc | Val acc |
 |---|---|---|---|---|---|
-| Huruf | Gambar + Video (frame statis) | 26 (A-Z) | 11.256 | 0.992 | 0.750 |
+| Huruf | Gambar + Video (frame statis) | 26 (A-Z) | 11.256 | 0.986 | 0.908 |
 | Angka | Gambar | 19 | 797 | 1.000 | 1.000 |
 | Kata  | Video (sequence) | 64 kata | 3.612 | 1.000 | 0.707 |
+
+> Update huruf: val acc sebelumnya (0.750) bias karena `_temporal_split` hanya
+> mengelompokkan per label, sehingga val set didominasi frame video (di-ingest
+> belakangan, `created_at` lebih baru) yang polanya beda dari mayoritas data
+> training (gambar). Diperbaiki dengan stratifikasi split per (label, sumber)
+> di `scripts/train.py`, sehingga val set kini representatif dari kedua sumber.
+> Angka & Kata belum diubah -- masih memakai split lama, menunggu retraining
+> berikutnya.
 
 Model tersimpan di `models/bisindo_{huruf,angka,kata}.joblib` (bundle joblib berisi
 `clf` (sklearn Pipeline: StandardScaler + MLPClassifier), daftar `labels`,
