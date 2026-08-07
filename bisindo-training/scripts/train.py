@@ -151,6 +151,42 @@ def _hand_invariant_expand(X: np.ndarray, y: list[str]) -> tuple[np.ndarray, lis
     return np.concatenate([X, swapped, mirrored], axis=0), list(y) * 3
 
 
+def _clean_hand_count(X, y, ts, src):
+    """Buang sampel yang jumlah tangan terdeteksinya menyimpang dari mayoritas kelas.
+
+    Contoh: gestur '11' (2 tangan) yang saat ingest hanya terdeteksi 1 tangan
+    menghasilkan fitur yang identik dengan gestur 1 tangan ('1') — sampel
+    seperti ini meracuni decision boundary, terutama setelah hand-invariant.
+    """
+    n, d = X.shape
+    if d != 126:
+        return X, y, ts, src
+    pts = X.reshape(n, 2, 21, 3)
+    has_hand = ~(pts == 0).all(axis=(2, 3))  # (n, 2)
+    counts = has_hand.sum(axis=1)
+    y_arr = np.asarray(y)
+    keep = np.ones(n, dtype=bool)
+    dropped: dict[str, int] = {}
+    for lbl in np.unique(y_arr):
+        m = y_arr == lbl
+        vals, cnts = np.unique(counts[m], return_counts=True)
+        mode = vals[cnts.argmax()]
+        bad = m & (counts != mode)
+        if bad.any():
+            dropped[str(lbl)] = int(bad.sum())
+            keep[bad] = False
+    if dropped:
+        detail = ", ".join(f"{k}:{v}" for k, v in sorted(dropped.items()))
+        print(f"clean-hands: buang {int((~keep).sum())} sampel menyimpang ({detail})")
+    idx = np.where(keep)[0]
+    return (
+        X[keep],
+        [y[i] for i in idx],
+        [ts[i] for i in idx],
+        [src[i] for i in idx],
+    )
+
+
 def _temporal_split(X, y, ts, test_size, src=None):
     """Split train/val urut waktu per label agar tidak bocor antar sesi.
 
@@ -193,12 +229,27 @@ def main() -> int:
         help="tambah varian swap-slot & mirror (kategori statis) agar robust "
         "terhadap penukaran tangan Kiri/Kanan saat live inference",
     )
+    ap.add_argument(
+        "--clean-hands",
+        action="store_true",
+        help="buang sampel statis yang jumlah tangannya menyimpang dari "
+        "mayoritas kelasnya (deteksi ingest gagal sebagian)",
+    )
+    ap.add_argument(
+        "--final",
+        action="store_true",
+        help="latih model final memakai SELURUH data (train+val digabung) "
+        "setelah konfigurasi tervalidasi; val acc yang dilaporkan tetap dari "
+        "split untuk referensi",
+    )
     args = ap.parse_args()
 
     if args.category == "kata":
         X, y, ts, src = _collect_sequence(args.category, args.seq_len)
     else:
         X, y, ts, src = _collect_static(args.category)
+        if args.clean_hands:
+            X, y, ts, src = _clean_hand_count(X, y, ts, src)
 
     n_classes = len(set(y))
     n_gambar = sum(1 for s in src if s == "gambar")
@@ -208,6 +259,10 @@ def main() -> int:
         raise SystemExit("Data tidak cukup untuk training (butuh >=2 kelas & sampel).")
 
     X_train, X_val, y_train, y_val = _temporal_split(X, y, ts, args.test_size, src=src)
+    if args.final:
+        # model final: pakai seluruh data agar varian sesi terbaru ikut terlatih
+        X_train = X
+        y_train = list(y)
     if args.hand_invariant and args.category != "kata":
         X_train, y_train_list = _hand_invariant_expand(X_train, list(y_train))
         y_train = y_train_list
