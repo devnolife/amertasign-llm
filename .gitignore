@@ -34,6 +34,9 @@ data/processed/*
 !data/**/.gitkeep
 backend/models/
 *.joblib
+# Pengecualian: model hasil training terpisah dari @muhasadhabib (Huruf/Angka via Gambar, Kata via Video)
+!bisindo-training/models/
+!bisindo-training/models/*.joblib
 *.pt
 *.onnx
 *.h5
