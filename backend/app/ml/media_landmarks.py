@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.config import PROJECT_ROOT
+from app.ml.hand_quality import clean_hands
 
 HAND_MODEL = (
     PROJECT_ROOT
@@ -53,7 +54,9 @@ def _to_hands(result) -> list[dict]:
                 ],
             }
         )
-    return hands
+    # Bersihkan tangan hantu & handedness ganda sebelum masuk pipeline fitur
+    # (bug lapangan: "3" terbaca "13", "11" terbaca "1").
+    return clean_hands(hands)
 
 
 def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
