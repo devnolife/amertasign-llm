@@ -8,6 +8,53 @@ Dua layanan: **backend** (FastAPI, port 8000) dan **frontend** (Next.js, port 30
 > override lokasinya lewat env `FRONTEND_DIR` (skrip) atau `FRONTEND_CONTEXT`
 > (docker compose).
 
+## Profil deploy (`AMERTASIGN_ROLE`)
+
+Backend yang sama bisa dijalankan dengan tiga peran berbeda:
+
+| Peran | Router aktif | Dipakai di |
+|---|---|---|
+| `all` (bawaan) | semua | pengembangan lokal, satu mesin |
+| `ai-core` | `/recognize`, `/train`, `/compose`, `/datasets`, `/ws`, `/internal` | server AI (punya GPU, model & dataset) |
+| `mobile` | `/api/v1/*` + `/api/v1/media` | VPS gateway (backend aplikasi Expo) |
+
+Pada peran `mobile`, pengenalan isyarat **tidak** dijalankan lokal: berkas
+diteruskan ke ai-core lewat `POST /internal/recognize-media`. Karena itu profil
+ini cukup memasang `backend/requirements-mobile.txt` (tanpa MediaPipe, OpenCV,
+scikit-learn — venv ~83 MB, bukan ~1,5 GB).
+
+```bash
+# VPS gateway (backend mobile)
+AMERTASIGN_ROLE=mobile
+AMERTASIGN_AI_CORE_URL=http://127.0.0.1:8000   # tunnel SSH ke server AI
+AMERTASIGN_AI_CORE_TOKEN=<opsional, disamakan di kedua sisi>
+
+# Server AI
+AMERTASIGN_ROLE=ai-core
+```
+
+> `/internal/*` **tidak boleh** diekspos lewat nginx publik — endpoint ini hanya
+> untuk backend mobile melalui jaringan privat/tunnel.
+
+### Susunan produksi saat ini
+
+```
+Klien (Expo / web)
+      │  https://amertasign.lab-if.tech
+      ▼
+VPS gateway ── nginx ─┬─ /api/v1/*  ──▶ 127.0.0.1:8020  backend mobile (ROLE=mobile)
+                      │                      └── meneruskan berkas ke ai-core
+                      ├─ /recognize, /train, /compose, /datasets, /ws
+                      │                 ──▶ 127.0.0.1:8000 ──(autossh)──▶ server AI :8010
+                      └─ /            ──▶ 127.0.0.1:3002  frontend Next.js
+
+Server AI (ROLE=ai-core, systemd user unit amertasign-backend)
+  model BISINDO/SIBI + dataset + MediaPipe
+```
+
+Restart backend di server AI: `./scripts/ai-server.sh` (me-restart systemd unit,
+bukan menjalankan uvicorn lepas — hindari dua instance berebut port).
+
 ## Opsi 1 — Docker Compose (disarankan)
 
 ```bash
@@ -73,6 +120,22 @@ python scripts/train.py --mode BISINDO --stage kata # kata
 ```
 
 Model `*.joblib` tersimpan di volume `amerta-models` dan dimuat otomatis.
+
+### Konvensi nama & promosi model
+
+Registry memuat `backend/models/{MODE}_{stage}.joblib` dengan
+stage `abjad | angka | kata | kalimat`. Model hasil `bisindo-training/`
+memakai nama lain (`bisindo_{huruf,angka,kata}.joblib`) dan tanpa metadata
+`max_hands/mode/stage`, jadi promosikan lewat:
+
+```bash
+cd backend
+.venv/bin/python scripts/promote_model.py --dry-run   # lihat rencana + kelas hilang
+.venv/bin/python scripts/promote_model.py             # salin + tambah metadata
+```
+
+Skrip menolak menimpa bila dimensi fitur tidak cocok dengan
+`app/ml/normalize.py`, dan mencadangkan model lama sebagai `*.joblib.bak-<stamp>`.
 
 ## Tes
 
