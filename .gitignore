@@ -67,3 +67,4 @@ amertasign/
 # Cache fitur & model eksperimen bisindo-training (besar, dihasilkan ulang)
 bisindo-training/data/
 bisindo-training/models/*_combined*.joblib
+bisindo-training/models/bisindo_statis.joblib
