@@ -1,0 +1,17 @@
+# Dependensi backend profil "mobile" (AMERTASIGN_ROLE=mobile).
+#
+# Backend mobile hanya melayani API /api/v1 dan meneruskan pengenalan isyarat
+# ke server AI, jadi paket berat (MediaPipe, OpenCV, scikit-learn, numpy,
+# pandas) TIDAK diperlukan — hemat ratusan MB dan mempercepat deploy.
+#
+# Untuk server AI gunakan requirements.txt yang lengkap.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+pydantic-settings>=2.3
+python-multipart>=0.0.9
+sqlalchemy>=2.0
+bcrypt>=4.1
+PyJWT>=2.8
+# httpx dipakai app/mobile/ai_client.py untuk meneruskan berkas ke ai-core.
+httpx>=0.27

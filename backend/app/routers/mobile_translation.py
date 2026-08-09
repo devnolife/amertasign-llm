@@ -14,27 +14,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.mobile.ai_client import recognize_media
 from app.mobile.deps import ApiError, get_db, ok
 from app.mobile.models import DictionaryEntry, SignMedia
 from app.mobile.sign_media import AVATAR_LABELS, AVATARS, DEFAULT_AVATAR, avatar_coverage
-from app.ml.media_landmarks import (
-    image_hands,
-    video_hands,
-    video_hands_timed,
-    video_sampled_frame_hands,
+from app.media_rules import (
+    ALLOWED_MIME,
+    IMAGE_EXTENSIONS,
+    MAX_UPLOAD_BYTES,
+    MAX_VIDEO_SECONDS,
+    VIDEO_EXTENSIONS,
+    video_duration_seconds,
 )
-from app.ml.registry import (
-    predict_frame,
-    predict_frame_labels,
-    predict_sequence,
-)
-from app.schemas.landmarks import (
-    Candidate,
-    FramePayload,
-    RecognitionResult,
-    Segment,
-    SequencePayload,
-)
+from app.schemas.landmarks import RecognitionResult
 
 router = APIRouter(prefix="/api/v1/translate", tags=["mobile-translation"])
 
@@ -56,22 +48,10 @@ class TextToSignRequest(BaseModel):
 UploadedMedia = Annotated[UploadFile, File(description="Gambar atau video isyarat")]
 RecognitionStage = Annotated[Literal["abjad", "angka", "kata", "auto"], Form()]
 
-# Batasan upload & pemrosesan AI (bagian 3 kontrak mobile).
-_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
-_MAX_VIDEO_SECONDS = 15.0
+# Batas waktu pemrosesan AI (bagian 3 kontrak mobile); batasan berkas ada di
+# app/media_rules.py agar sama persis dengan yang divalidasi ai-core.
 _IMAGE_TIMEOUT_SECONDS = 45.0  # mobile menunggu 60 dtk untuk gambar
 _VIDEO_TIMEOUT_SECONDS = 100.0  # mobile menunggu 120 dtk untuk video
-_ALLOWED_MIME = {
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/bmp",
-    "video/mp4",
-    "video/quicktime",
-    "video/x-msvideo",
-    "video/x-matroska",
-    "video/webm",
-}
 _RECOGNITION_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sign-reco")
 
 
@@ -87,25 +67,6 @@ def _run_recognition(task: Callable[[], RecognitionResult], timeout_s: float) ->
             "PROCESSING_TIMEOUT",
             "Analisis isyarat memakan waktu terlalu lama. Silakan coba lagi.",
         ) from None
-
-
-def _video_duration_seconds(path: Path) -> float | None:
-    """Durasi video via metadata; None bila tidak bisa ditentukan (fail-open)."""
-    try:
-        import cv2
-    except ImportError:
-        return None
-    capture = cv2.VideoCapture(str(path))
-    try:
-        if not capture.isOpened():
-            return None
-        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
-        frames = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-        if fps <= 0 or frames <= 0:
-            return None
-        return frames / fps
-    finally:
-        capture.release()
 
 
 def _absolute_url(request: Request, value: str) -> str:
@@ -306,299 +267,17 @@ def list_avatars(db: Session = Depends(get_db)) -> dict:
     )
 
 
-def _predict_image_frame(temp_path: Path, stage: str) -> RecognitionResult:
-    """Kenali satu gambar; stage "auto" mencoba model abjad DAN angka.
-
-    Huruf dan angka BISINDO sama-sama gestur statis, jadi keduanya dijalankan
-    lalu diambil yang paling yakin. Kandidat kedua model digabung agar klien
-    tetap melihat alternatif lintas model.
-    """
-    hands = image_hands(temp_path)
-    stages = ("abjad", "angka") if stage == "auto" else (stage,)
-    results = [
-        predict_frame(FramePayload(mode="BISINDO", stage=s, hands=hands))
-        for s in stages
-    ]
-
-    usable = [result for result in results if result.model_loaded and result.text]
-    best = max(usable, key=lambda r: r.confidence) if usable else results[0]
-    if len(usable) > 1:
-        best = best.model_copy(update={"candidates": _merge_candidates(usable)})
-    if stage != best.stage:
-        best = best.model_copy(update={"stage": stage})
-    return best
-
-
-def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[Candidate]:
-    """Gabungkan kandidat beberapa model, dedup per label, urut confidence."""
-    best_by_label: dict[str, Candidate] = {}
-    for result in results:
-        for candidate in result.candidates:
-            current = best_by_label.get(candidate.label)
-            if current is None or candidate.confidence > current.confidence:
-                best_by_label[candidate.label] = candidate
-    ranked = sorted(best_by_label.values(), key=lambda c: c.confidence, reverse=True)
-    return ranked[:limit]
-
-
-# Parameter segmentasi multi-gerakan (frame ber-stride 2 ≈ 15 fps efektif).
-_MIN_LETTER_RUN = 6  # ≈0,4 dtk menahan satu huruf agar dihitung sebagai segmen
-_LETTER_MERGE_GAP = 3  # sela kecil (transisi) antar run label sama → digabung
-_WORD_GAP_FRAMES = 5  # ≈0,33 dtk tanpa tangan = pemisah antar kata
-_MIN_WORD_CHUNK = 6  # frame terdeteksi minimal agar potongan kata dianggap sah
-_LETTER_COVERAGE_MIN = 0.55  # run huruf harus menutupi mayoritas frame bertangan
-_WORD_OVERRIDE_CONF = 0.9  # model kata sangat yakin → 2 hold huruf dianggap bagian kata
-
-
-def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment], float]:
-    """Deteksi rangkaian huruf: run label stabil dari klasifikasi per frame.
-
-    Mengembalikan (segments, coverage); coverage = rasio frame bertangan yang
-    tercakup run huruf valid — pembeda ejaan asli dari hold sesaat dalam kata.
-    """
-    per_frame = predict_frame_labels("BISINDO", "abjad", frames)
-    if not per_frame:
-        return [], 0.0
-
-    runs: list[dict] = []  # {label, start, end, confs}
-    for index, (label, confidence) in enumerate(per_frame):
-        if label is None:
-            continue
-        if runs and runs[-1]["label"] == label and index - runs[-1]["end"] <= 1:
-            runs[-1]["end"] = index
-            runs[-1]["confs"].append(confidence)
-        else:
-            runs.append(
-                {"label": label, "start": index, "end": index, "confs": [confidence]}
-            )
-
-    valid = [
-        run
-        for run in runs
-        if (run["end"] - run["start"] + 1) >= _MIN_LETTER_RUN
-        and sum(run["confs"]) / len(run["confs"]) >= settings.min_confidence
-    ]
-
-    merged: list[dict] = []
-    for run in valid:
-        previous = merged[-1] if merged else None
-        if (
-            previous is not None
-            and previous["label"] == run["label"]
-            and run["start"] - previous["end"] <= _LETTER_MERGE_GAP
-        ):
-            previous["end"] = run["end"]
-            previous["confs"].extend(run["confs"])
-        else:
-            merged.append(run)
-
-    return [
-        Segment(
-            label=run["label"],
-            kind="huruf",
-            confidence=round(sum(run["confs"]) / len(run["confs"]), 4),
-            startMs=timestamps[run["start"]],
-            endMs=timestamps[run["end"]],
-        )
-        for run in merged
-    ], (
-        sum(run["end"] - run["start"] + 1 for run in merged)
-        / max(1, sum(1 for hands in frames if hands))
-    )
-
-
-def _word_segments(frames: list, timestamps: list[int]) -> list[Segment]:
-    """Deteksi rangkaian kata: potong urutan pada jeda tanpa tangan, kenali per potongan."""
-    chunks: list[tuple[int, int]] = []
-    start: int | None = None
-    empty_streak = 0
-    for index, hands in enumerate(frames):
-        if hands:
-            if start is None:
-                start = index
-            empty_streak = 0
-            continue
-        if start is None:
-            continue
-        empty_streak += 1
-        if empty_streak >= _WORD_GAP_FRAMES:
-            chunks.append((start, index - empty_streak))
-            start = None
-            empty_streak = 0
-    if start is not None:
-        end = len(frames) - 1
-        while end > start and not frames[end]:
-            end -= 1
-        chunks.append((start, end))
-
-    chunks = [
-        (s, e)
-        for s, e in chunks
-        if sum(1 for hands in frames[s : e + 1] if hands) >= _MIN_WORD_CHUNK
-    ]
-    if len(chunks) < 2:
-        return []
-
-    segments: list[Segment] = []
-    for s, e in chunks:
-        result = predict_sequence(
-            SequencePayload(mode="BISINDO", stage="kata", frames=frames[s : e + 1])
-        )
-        if result.model_loaded and result.text:
-            segments.append(
-                Segment(
-                    label=result.text,
-                    kind=result.kind,
-                    confidence=round(result.confidence, 4),
-                    startMs=timestamps[s],
-                    endMs=timestamps[e],
-                )
-            )
-    return segments
-
-
-def _multi_segment_result(
-    segments: list[Segment], singles: list[RecognitionResult]
-) -> RecognitionResult:
-    """Susun hasil gabungan dari beberapa segmen gerakan berurutan."""
-    kinds = {segment.kind for segment in segments}
-    joiner = "" if kinds == {"huruf"} else " "
-    text = joiner.join(segment.label for segment in segments)
-    kind = kinds.pop() if len(kinds) == 1 else "kata"
-    confidence = round(sum(s.confidence for s in segments) / len(segments), 4)
-
-    candidates = [Candidate(label=text, confidence=confidence, kind=kind)]
-    for candidate in _merge_candidates(singles, limit=4):
-        if candidate.label != text:
-            candidates.append(candidate)
-    return RecognitionResult(
-        text=text,
-        kind=kind,
-        confidence=confidence,
-        candidates=candidates[:5],
-        mode="BISINDO",
-        stage="auto",
-        model_loaded=True,
-        note=None,
-        segments=segments,
-    )
-
-
-def _auto_video_result(temp_path: Path) -> RecognitionResult:
-    """Stage auto untuk video: baca SEMUA gerakan berurutan, lalu sambung hasilnya.
-
-    1. Segmentasi huruf: klasifikasi per frame → run label stabil (ejaan huruf).
-    2. Segmentasi kata: potong pada jeda tanpa tangan → model kata per potongan.
-    3. Bila hanya satu gerakan, bandingkan model kata (urutan penuh) vs model
-       abjad (sampling frame tengah) seperti sebelumnya.
-    """
-    frames, timestamps = video_hands_timed(temp_path)
-
-    sequence_result: RecognitionResult | None = None
-    if frames:
-        sequence_result = predict_sequence(
-            SequencePayload(mode="BISINDO", stage="kata", frames=frames)
-        )
-
-    # Model kata (64 kelas) tidak lagi memuat kelas angka seperti model lama,
-    # jadi angka pada video hanya terjangkau lewat klasifikasi frame statis di
-    # bawah ini — isyarat angka BISINDO memang gestur diam.
-    frame_result: RecognitionResult | None = None
-    for hands in video_sampled_frame_hands(temp_path):
-        if not hands:
-            continue
-        for static_stage in ("abjad", "angka"):
-            result = predict_frame(
-                FramePayload(mode="BISINDO", stage=static_stage, hands=hands)
-            )
-            if not result.model_loaded:
-                continue
-            if frame_result is None or result.confidence > frame_result.confidence:
-                frame_result = result
-
-    singles = [
-        result
-        for result in (sequence_result, frame_result)
-        if result is not None and result.model_loaded and result.candidates
-    ]
-
-    if frames:
-        letter_track, letter_coverage = _letter_segments(frames, timestamps)
-        word_track = _word_segments(frames, timestamps)
-        word_conf = (
-            sequence_result.confidence
-            if sequence_result is not None
-            and sequence_result.model_loaded
-            and sequence_result.text
-            else 0.0
-        )
-        # Ejaan huruf sah bila run-nya menutupi mayoritas rekaman DAN model kata
-        # tidak sangat yakin (hold di tengah kata sering mirip huruf); rangkaian
-        # ≥3 huruf berbeda selalu dianggap ejaan.
-        letters_ok = (
-            len(letter_track) >= 2
-            and letter_coverage >= _LETTER_COVERAGE_MIN
-            and (
-                word_conf < _WORD_OVERRIDE_CONF
-                or len({s.label for s in letter_track}) >= 3
-            )
-        )
-        multi: list[Segment] | None = None
-        if letters_ok and len(word_track) >= 2:
-            letter_mean = sum(s.confidence for s in letter_track) / len(letter_track)
-            word_mean = sum(s.confidence for s in word_track) / len(word_track)
-            multi = letter_track if letter_mean >= word_mean else word_track
-        elif letters_ok:
-            multi = letter_track
-        elif len(word_track) >= 2:
-            multi = word_track
-        if multi:
-            return _multi_segment_result(multi, singles)
-
-    if not singles:
-        fallback = sequence_result or frame_result
-        note = (
-            fallback.note
-            if fallback is not None and fallback.note
-            else "Tidak ada tangan terdeteksi."
-        )
-        return RecognitionResult(
-            text="",
-            confidence=0.0,
-            mode="BISINDO",
-            stage="auto",
-            model_loaded=any(
-                result.model_loaded
-                for result in (sequence_result, frame_result)
-                if result is not None
-            ),
-            note=note,
-        )
-
-    winner = max(singles, key=lambda r: (bool(r.text), r.confidence))
-    return RecognitionResult(
-        text=winner.text,
-        kind=winner.kind,
-        confidence=winner.confidence,
-        candidates=_merge_candidates(singles),
-        mode="BISINDO",
-        stage="auto",
-        model_loaded=True,
-        note=winner.note,
-    )
-
-
 @router.post("/sign-to-text")
 def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict:
     """Kenali isyarat dari foto/video; stage "auto" memilih model terbaik sendiri."""
     suffix = Path(file.filename or "upload").suffix.lower()
-    image_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-    video_extensions = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+    image_extensions = IMAGE_EXTENSIONS
+    video_extensions = VIDEO_EXTENSIONS
     allowed = image_extensions | video_extensions
     if suffix not in allowed:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Gunakan gambar JPG/PNG atau video MP4/MOV.")
     content_type = (file.content_type or "").split(";")[0].strip().lower()
-    if content_type and content_type != "application/octet-stream" and content_type not in _ALLOWED_MIME:
+    if content_type and content_type != "application/octet-stream" and content_type not in ALLOWED_MIME:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Format media tidak didukung. Gunakan JPG/PNG atau MP4.")
     if stage in {"abjad", "angka"} and suffix not in image_extensions:
         raise ApiError(
@@ -614,33 +293,25 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
             total = 0
             while chunk := file.file.read(1024 * 1024):
                 total += len(chunk)
-                if total > _MAX_UPLOAD_BYTES:
+                if total > MAX_UPLOAD_BYTES:
                     raise ApiError(413, "FILE_TOO_LARGE", "Ukuran berkas maksimal 40 MB.")
                 temp.write(chunk)
 
         if suffix in video_extensions:
-            duration = _video_duration_seconds(temp_path)
-            if duration is not None and duration > _MAX_VIDEO_SECONDS + 0.5:
+            duration = video_duration_seconds(temp_path)
+            if duration is not None and duration > MAX_VIDEO_SECONDS + 0.5:
                 raise ApiError(400, "VIDEO_TOO_LONG", "Durasi video maksimal 15 detik.")
 
         media_path = temp_path
-        if suffix in image_extensions:
-            # stage "abjad"/"angka" atau "auto" dengan gambar: jalur frame statis.
-            result = _run_recognition(
-                lambda: _predict_image_frame(media_path, stage), _IMAGE_TIMEOUT_SECONDS
-            )
-        elif stage == "auto":
-            result = _run_recognition(
-                lambda: _auto_video_result(media_path), _VIDEO_TIMEOUT_SECONDS
-            )
-        else:
-            def _recognize_word() -> RecognitionResult:
-                frames = video_hands(media_path)
-                return predict_sequence(
-                    SequencePayload(mode="BISINDO", stage="kata", frames=frames)
-                )
-
-            result = _run_recognition(_recognize_word, _VIDEO_TIMEOUT_SECONDS)
+        filename = file.filename or f"upload{suffix}"
+        timeout_s = (
+            _IMAGE_TIMEOUT_SECONDS
+            if suffix in image_extensions
+            else _VIDEO_TIMEOUT_SECONDS
+        )
+        result = _run_recognition(
+            lambda: recognize_media(media_path, stage, suffix, filename), timeout_s
+        )
         return ok(result.model_dump())
     except ApiError:
         raise

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -65,6 +66,15 @@ class Settings(BaseSettings):
     password_reset_otp_minutes: int = 10
     password_reset_token_minutes: int = 15
     password_reset_max_attempts: int = 5
+
+    # Profil deploy. "all" = satu proses berisi semua router (perilaku lama),
+    # "ai-core" = hanya AI (recognize/train/compose) di server AI, "mobile" =
+    # hanya API mobile di VPS dengan AI diteruskan ke ai-core.
+    role: Literal["all", "ai-core", "mobile"] = "all"
+    # Dipakai profil "mobile": alamat internal ai-core (mis. lewat tunnel SSH).
+    ai_core_url: str = ""
+    ai_core_token: str = ""
+    ai_core_timeout: float = 120.0
 
     # Aset HandLandmarker (~7,8 MB) dipakai backend untuk mengekstrak landmark
     # dari gambar/video unggahan. Kosong = cari otomatis di lokasi bawaan.

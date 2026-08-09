@@ -685,7 +685,7 @@ def _patch_sign_models(
     monkeypatch, sequence_result, frame_result, per_frame_labels=None, frames=None
 ):
     """Tukar deteksi MediaPipe + kedua model dengan hasil kalengan."""
-    import app.routers.mobile_translation as tr
+    import app.ml.media_recognition as tr
 
     if frames is None:
         frames = [[_fake_hand()] for _ in range(12)]

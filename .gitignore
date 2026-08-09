@@ -63,3 +63,7 @@ data/mobile.db-wal
 
 # repo terpisah (devnolife/amertasign)
 amertasign/
+
+# Cache fitur & model eksperimen bisindo-training (besar, dihasilkan ulang)
+bisindo-training/data/
+bisindo-training/models/*_combined*.joblib

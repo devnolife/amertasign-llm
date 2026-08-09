@@ -15,25 +15,21 @@ from app.config import settings
 from app.mobile.db import init_db
 from app.mobile.deps import ApiError
 from app.mobile.sign_media import sync_sign_media_dictionary
-from app.routers import (
-    compose,
-    data,
-    health,
-    mobile_auth,
-    mobile_dictionary,
-    mobile_history,
-    mobile_translation,
-    mobile_users,
-    recognize,
-    train,
-)
+from app.routers import health
 
 logger = logging.getLogger("amertasign")
 
+# Profil deploy menentukan router mana yang aktif (lihat AMERTASIGN_ROLE).
+# Impor router AI sengaja ditunda: pada profil "mobile" paket berat (MediaPipe,
+# scikit-learn, OpenCV) tidak perlu terpasang sama sekali.
+_SERVES_AI = settings.role in {"all", "ai-core"}
+_SERVES_MOBILE = settings.role in {"all", "mobile"}
+
 app = FastAPI(title=settings.app_name, debug=settings.debug)
-init_db()
-if settings.auto_sync_sign_media:
-    sync_sign_media_dictionary()
+if _SERVES_MOBILE:
+    init_db()
+    if settings.auto_sync_sign_media:
+        sync_sign_media_dictionary()
 
 
 def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
@@ -96,22 +92,39 @@ app.add_middleware(
 )
 
 app.include_router(health.router)
-app.include_router(recognize.router)
-app.include_router(data.router)
-app.include_router(train.router)
-app.include_router(compose.router)
+
+# Router AI — hanya di server AI (profil "ai-core"/"all").
+if _SERVES_AI:
+    from app.routers import compose, data, internal_ai, recognize, train
+
+    app.include_router(recognize.router)
+    app.include_router(data.router)
+    app.include_router(train.router)
+    app.include_router(compose.router)
+    # Endpoint internal untuk backend mobile; jangan diekspos lewat nginx publik.
+    app.include_router(internal_ai.router)
 
 # API mobile (React Native / Expo) — lihat mobile.md
-app.include_router(mobile_auth.router)
-app.include_router(mobile_history.router)
-app.include_router(mobile_dictionary.router)
-app.include_router(mobile_translation.router)
-app.include_router(mobile_users.router)
+if _SERVES_MOBILE:
+    from app.routers import (
+        mobile_auth,
+        mobile_dictionary,
+        mobile_history,
+        mobile_translation,
+        mobile_users,
+    )
+
+    app.include_router(mobile_auth.router)
+    app.include_router(mobile_history.router)
+    app.include_router(mobile_dictionary.router)
+    app.include_router(mobile_translation.router)
+    app.include_router(mobile_users.router)
 
 # Media peraga hasil scripts/build_sign_media.py. Folder selalu dibuat agar
 # backend tetap bisa start sebelum proses build media pertama.
 sign_media_dir = settings.data_dir / "public" / "sign_media"
-sign_media_dir.mkdir(parents=True, exist_ok=True)
+if _SERVES_MOBILE:
+    sign_media_dir.mkdir(parents=True, exist_ok=True)
 
 
 class ImmutableStaticFiles(StaticFiles):
@@ -128,11 +141,19 @@ class ImmutableStaticFiles(StaticFiles):
         return response
 
 
-app.mount(
-    "/api/v1/media", ImmutableStaticFiles(directory=sign_media_dir), name="sign-media"
-)
+if _SERVES_MOBILE:
+    app.mount(
+        "/api/v1/media",
+        ImmutableStaticFiles(directory=sign_media_dir),
+        name="sign-media",
+    )
 
 
 @app.get("/")
 def root() -> dict:
-    return {"app": settings.app_name, "docs": "/docs", "health": "/health"}
+    return {
+        "app": settings.app_name,
+        "role": settings.role,
+        "docs": "/docs",
+        "health": "/health",
+    }
