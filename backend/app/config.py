@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     password_reset_token_minutes: int = 15
     password_reset_max_attempts: int = 5
 
+    # Aset HandLandmarker (~7,8 MB) dipakai backend untuk mengekstrak landmark
+    # dari gambar/video unggahan. Kosong = cari otomatis di lokasi bawaan.
+    hand_model_path: str = ""
+
     auto_sync_sign_media: bool = True
     # Durasi tahan (ms) yang disarankan untuk unit bergambar (ejaan huruf).
     sign_image_duration_ms: int = 1600

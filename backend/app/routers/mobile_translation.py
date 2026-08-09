@@ -54,7 +54,7 @@ class TextToSignRequest(BaseModel):
 
 
 UploadedMedia = Annotated[UploadFile, File(description="Gambar atau video isyarat")]
-RecognitionStage = Annotated[Literal["abjad", "kata", "auto"], Form()]
+RecognitionStage = Annotated[Literal["abjad", "angka", "kata", "auto"], Form()]
 
 # Batasan upload & pemrosesan AI (bagian 3 kontrak mobile).
 _MAX_UPLOAD_BYTES = 40 * 1024 * 1024
@@ -307,12 +307,26 @@ def list_avatars(db: Session = Depends(get_db)) -> dict:
 
 
 def _predict_image_frame(temp_path: Path, stage: str) -> RecognitionResult:
-    """Jalankan model abjad pada satu gambar; stage respons mengikuti permintaan."""
+    """Kenali satu gambar; stage "auto" mencoba model abjad DAN angka.
+
+    Huruf dan angka BISINDO sama-sama gestur statis, jadi keduanya dijalankan
+    lalu diambil yang paling yakin. Kandidat kedua model digabung agar klien
+    tetap melihat alternatif lintas model.
+    """
     hands = image_hands(temp_path)
-    result = predict_frame(FramePayload(mode="BISINDO", stage="abjad", hands=hands))
-    if stage != "abjad":
-        result = result.model_copy(update={"stage": stage})
-    return result
+    stages = ("abjad", "angka") if stage == "auto" else (stage,)
+    results = [
+        predict_frame(FramePayload(mode="BISINDO", stage=s, hands=hands))
+        for s in stages
+    ]
+
+    usable = [result for result in results if result.model_loaded and result.text]
+    best = max(usable, key=lambda r: r.confidence) if usable else results[0]
+    if len(usable) > 1:
+        best = best.model_copy(update={"candidates": _merge_candidates(usable)})
+    if stage != best.stage:
+        best = best.model_copy(update={"stage": stage})
+    return best
 
 
 def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[Candidate]:
@@ -486,15 +500,21 @@ def _auto_video_result(temp_path: Path) -> RecognitionResult:
             SequencePayload(mode="BISINDO", stage="kata", frames=frames)
         )
 
+    # Model kata (64 kelas) tidak lagi memuat kelas angka seperti model lama,
+    # jadi angka pada video hanya terjangkau lewat klasifikasi frame statis di
+    # bawah ini — isyarat angka BISINDO memang gestur diam.
     frame_result: RecognitionResult | None = None
     for hands in video_sampled_frame_hands(temp_path):
         if not hands:
             continue
-        result = predict_frame(
-            FramePayload(mode="BISINDO", stage="abjad", hands=hands)
-        )
-        if frame_result is None or result.confidence > frame_result.confidence:
-            frame_result = result
+        for static_stage in ("abjad", "angka"):
+            result = predict_frame(
+                FramePayload(mode="BISINDO", stage=static_stage, hands=hands)
+            )
+            if not result.model_loaded:
+                continue
+            if frame_result is None or result.confidence > frame_result.confidence:
+                frame_result = result
 
     singles = [
         result
@@ -580,8 +600,10 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     if content_type and content_type != "application/octet-stream" and content_type not in _ALLOWED_MIME:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Format media tidak didukung. Gunakan JPG/PNG atau MP4.")
-    if stage == "abjad" and suffix not in image_extensions:
-        raise ApiError(400, "STAGE_MEDIA_MISMATCH", "Mode abjad membutuhkan gambar.")
+    if stage in {"abjad", "angka"} and suffix not in image_extensions:
+        raise ApiError(
+            400, "STAGE_MEDIA_MISMATCH", f"Mode {stage} membutuhkan gambar."
+        )
     if stage == "kata" and suffix not in video_extensions:
         raise ApiError(400, "STAGE_MEDIA_MISMATCH", "Mode kata membutuhkan video.")
 
@@ -603,7 +625,7 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
 
         media_path = temp_path
         if suffix in image_extensions:
-            # stage "abjad" atau "auto" dengan gambar: cukup model abjad.
+            # stage "abjad"/"angka" atau "auto" dengan gambar: jalur frame statis.
             result = _run_recognition(
                 lambda: _predict_image_frame(media_path, stage), _IMAGE_TIMEOUT_SECONDS
             )

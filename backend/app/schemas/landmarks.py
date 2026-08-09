@@ -10,7 +10,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 Mode = Literal["BISINDO", "SIBI"]
-Stage = Literal["abjad", "kata", "kalimat", "auto"]
+Stage = Literal["abjad", "angka", "kata", "kalimat", "auto"]
 # Jenis label hasil pengenalan, ditentukan server dari model/kelas asal.
 Kind = Literal["huruf", "angka", "kata"]
 Handedness = Literal["Left", "Right"]

@@ -3,17 +3,46 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.config import PROJECT_ROOT
+from app.config import PROJECT_ROOT, settings
 from app.ml.hand_quality import clean_hands
 
-HAND_MODEL = (
-    PROJECT_ROOT
-    / "frontend"
-    / "public"
-    / "mediapipe"
-    / "models"
-    / "hand_landmarker.task"
+# Lokasi berkas HandLandmarker. Sejak frontend dipindah ke repo terpisah
+# (devnolife/amertasign-nextjs), aset ini tidak lagi ada di PROJECT_ROOT/frontend
+# melainkan di repo web yang bersebelahan. Kandidat dicoba berurutan agar backend
+# tetap jalan pada tata letak lama maupun baru; override lewat
+# AMERTASIGN_HAND_MODEL_PATH.
+_MODEL_RELATIVE = Path("public") / "mediapipe" / "models" / "hand_landmarker.task"
+_HAND_MODEL_CANDIDATES = (
+    PROJECT_ROOT.parent / "web" / _MODEL_RELATIVE,
+    PROJECT_ROOT / "frontend" / _MODEL_RELATIVE,
+    PROJECT_ROOT / "backend" / "models" / "hand_landmarker.task",
 )
+
+
+def hand_model_path() -> Path:
+    """Cari berkas HandLandmarker; diselesaikan saat dipanggil, bukan saat impor.
+
+    Resolusi saat impor membuat berkas yang baru disalin setelah proses hidup
+    tidak pernah terbaca sampai backend di-restart.
+    """
+    override = (settings.hand_model_path or "").strip()
+    if override:
+        return Path(override).expanduser()
+    for candidate in _HAND_MODEL_CANDIDATES:
+        if candidate.exists():
+            return candidate
+    return _HAND_MODEL_CANDIDATES[0]
+
+
+def _require_hand_model() -> Path:
+    path = hand_model_path()
+    if not path.exists():
+        tried = "\n  ".join(str(c) for c in _HAND_MODEL_CANDIDATES)
+        raise RuntimeError(
+            "Model HandLandmarker tidak ditemukan. Setel AMERTASIGN_HAND_MODEL_PATH "
+            f"atau letakkan berkas di salah satu lokasi:\n  {tried}"
+        )
+    return path
 
 
 def _imports():
@@ -61,14 +90,13 @@ def _to_hands(result) -> list[dict]:
 
 def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
-    if not HAND_MODEL.exists():
-        raise RuntimeError(f"Model HandLandmarker tidak ditemukan: {HAND_MODEL}")
+    model_path = _require_hand_model()
     frame = cv2.imread(str(path))
     if frame is None:
         raise ValueError("Gambar tidak dapat dibaca.")
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     options = Options(
-        base_options=BaseOptions(model_asset_path=str(HAND_MODEL)),
+        base_options=BaseOptions(model_asset_path=str(model_path)),
         running_mode=RunningMode.IMAGE,
         num_hands=num_hands,
     )
@@ -88,8 +116,7 @@ def video_sampled_frame_hands(
     dengan foto tunggal yang dikirim ke model abjad.
     """
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
-    if not HAND_MODEL.exists():
-        raise RuntimeError(f"Model HandLandmarker tidak ditemukan: {HAND_MODEL}")
+    model_path = _require_hand_model()
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError("Video tidak dapat dibaca.")
@@ -102,7 +129,7 @@ def video_sampled_frame_hands(
             {min(frame_count - 1, max(0, int(frame_count * pos))) for pos in positions}
         )
         options = Options(
-            base_options=BaseOptions(model_asset_path=str(HAND_MODEL)),
+            base_options=BaseOptions(model_asset_path=str(model_path)),
             running_mode=RunningMode.IMAGE,
             num_hands=num_hands,
         )
@@ -131,14 +158,13 @@ def video_hands_timed(
     (list tangan kosong) sebagai penanda jeda antar gerakan.
     """
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
-    if not HAND_MODEL.exists():
-        raise RuntimeError(f"Model HandLandmarker tidak ditemukan: {HAND_MODEL}")
+    model_path = _require_hand_model()
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError("Video tidak dapat dibaca.")
     fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
     options = Options(
-        base_options=BaseOptions(model_asset_path=str(HAND_MODEL)),
+        base_options=BaseOptions(model_asset_path=str(model_path)),
         running_mode=RunningMode.VIDEO,
         num_hands=num_hands,
     )
