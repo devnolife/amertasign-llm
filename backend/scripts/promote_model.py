@@ -36,6 +36,9 @@ PROMOTIONS = [
     ("bisindo_huruf.joblib", "BISINDO", "abjad"),
     ("bisindo_angka.joblib", "BISINDO", "angka"),
     ("bisindo_kata.joblib", "BISINDO", "kata"),
+    # Model 45 kelas (huruf+angka) — dipakai stage "auto" untuk memutuskan
+    # kategori sebelum menyerahkan label ke model spesialis.
+    ("bisindo_statis.joblib", "BISINDO", "statis"),
 ]
 
 MAX_HANDS = 2  # BISINDO selalu dua tangan

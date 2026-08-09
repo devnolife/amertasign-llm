@@ -45,6 +45,19 @@ def _require_hand_model() -> Path:
     return path
 
 
+# Confidence bertingkat untuk gambar sulit; 0.5 adalah bawaan MediaPipe.
+_DETECT_CONFIDENCES = (0.5, 0.3, 0.15)
+
+
+def _equalize(bgr):
+    """Ratakan histogram kanal luminance agar tangan lebih kontras."""
+    import cv2
+
+    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    ycrcb[:, :, 0] = cv2.equalizeHist(ycrcb[:, :, 0])
+    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+
+
 def _imports():
     try:
         import cv2
@@ -89,20 +102,39 @@ def _to_hands(result) -> list[dict]:
 
 
 def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
+    """Landmark tangan dari satu gambar, dengan fallback bila deteksi gagal.
+
+    Foto kiriman pengguna sering sulit: cahaya kurang, kontras rendah, atau
+    tangan kecil di frame. Pada confidence bawaan MediaPipe banyak yang gagal
+    total sehingga aplikasi hanya membalas "Tidak ada tangan terdeteksi".
+    Karena itu deteksi diulang dengan confidence lebih longgar dan versi yang
+    kontrasnya diratakan — mengikuti pipeline ingest bisindo-training. Percobaan
+    tambahan hanya berjalan ketika percobaan sebelumnya gagal, jadi gambar yang
+    mudah tetap secepat sebelumnya.
+    """
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
     model_path = _require_hand_model()
     frame = cv2.imread(str(path))
     if frame is None:
         raise ValueError("Gambar tidak dapat dibaca.")
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    options = Options(
-        base_options=BaseOptions(model_asset_path=str(model_path)),
-        running_mode=RunningMode.IMAGE,
-        num_hands=num_hands,
-    )
-    with HandLandmarker.create_from_options(options) as detector:
-        result = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
-    return _to_hands(result)
+
+    for variant in (frame, _equalize(frame)):
+        rgb = cv2.cvtColor(variant, cv2.COLOR_BGR2RGB)
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        for confidence in _DETECT_CONFIDENCES:
+            options = Options(
+                base_options=BaseOptions(model_asset_path=str(model_path)),
+                running_mode=RunningMode.IMAGE,
+                num_hands=num_hands,
+                min_hand_detection_confidence=confidence,
+                min_hand_presence_confidence=confidence,
+            )
+            with HandLandmarker.create_from_options(options) as detector:
+                result = detector.detect(image)
+            hands = _to_hands(result)
+            if hands:
+                return hands
+    return []
 
 
 def video_sampled_frame_hands(

@@ -28,27 +28,42 @@ from app.schemas.landmarks import (
 )
 
 
-def _predict_image_frame(temp_path: Path, stage: str) -> RecognitionResult:
-    """Kenali satu gambar; stage "auto" mencoba model abjad DAN angka.
+def _static_frame_result(hands: list, stage: str) -> RecognitionResult:
+    """Kenali gestur statis (huruf/angka) dari satu frame landmark.
 
-    Huruf dan angka BISINDO sama-sama gestur statis, jadi keduanya dijalankan
-    lalu diambil yang paling yakin. Kandidat kedua model digabung agar klien
-    tetap melihat alternatif lintas model.
+    Untuk stage "auto" kategori ditentukan model 45 kelas (huruf+angka) lebih
+    dulu, baru labelnya diserahkan ke model spesialis. Membandingkan confidence
+    dua model terpisah tidak sah: keduanya menghasilkan softmax jenuh (~1.0)
+    sehingga foto "B" (abjad 0.9991) bisa kalah tipis oleh "5" (angka 0.9998).
+    Model gabungan memakai satu softmax, jadi huruf dan angka benar-benar
+    dibandingkan setara.
     """
-    hands = image_hands(temp_path)
-    stages = ("abjad", "angka") if stage == "auto" else (stage,)
-    results = [
-        predict_frame(FramePayload(mode="BISINDO", stage=s, hands=hands))
-        for s in stages
-    ]
+    if stage != "auto":
+        return predict_frame(FramePayload(mode="BISINDO", stage=stage, hands=hands))
 
-    usable = [result for result in results if result.model_loaded and result.text]
-    best = max(usable, key=lambda r: r.confidence) if usable else results[0]
-    if len(usable) > 1:
-        best = best.model_copy(update={"candidates": _merge_candidates(usable)})
-    if stage != best.stage:
-        best = best.model_copy(update={"stage": stage})
-    return best
+    unified = predict_frame(FramePayload(mode="BISINDO", stage="statis", hands=hands))
+    if not unified.model_loaded or not unified.text:
+        # Model gabungan belum tersedia — kembali ke perilaku lama (abjad saja)
+        # agar huruf tidak pernah tertukar jadi angka tanpa dasar.
+        return predict_frame(FramePayload(mode="BISINDO", stage="abjad", hands=hands))
+
+    kategori = "angka" if unified.text.isdigit() else "abjad"
+    detail = predict_frame(FramePayload(mode="BISINDO", stage=kategori, hands=hands))
+    if not detail.model_loaded or not detail.text:
+        return unified
+    # Kandidat digabung supaya klien tetap melihat alternatif lintas kategori.
+    return detail.model_copy(
+        update={"candidates": _merge_candidates([detail, unified])}
+    )
+
+
+def _predict_image_frame(temp_path: Path, stage: str) -> RecognitionResult:
+    """Kenali satu gambar; stage "auto" memilih kategori huruf/angka sendiri."""
+    hands = image_hands(temp_path)
+    result = _static_frame_result(hands, stage)
+    if stage != result.stage:
+        result = result.model_copy(update={"stage": stage})
+    return result
 
 
 def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[Candidate]:
@@ -229,14 +244,11 @@ def _auto_video_result(temp_path: Path) -> RecognitionResult:
     for hands in video_sampled_frame_hands(temp_path):
         if not hands:
             continue
-        for static_stage in ("abjad", "angka"):
-            result = predict_frame(
-                FramePayload(mode="BISINDO", stage=static_stage, hands=hands)
-            )
-            if not result.model_loaded:
-                continue
-            if frame_result is None or result.confidence > frame_result.confidence:
-                frame_result = result
+        result = _static_frame_result(hands, "auto")
+        if not result.model_loaded:
+            continue
+        if frame_result is None or result.confidence > frame_result.confidence:
+            frame_result = result
 
     singles = [
         result

@@ -103,6 +103,7 @@ def kind_for_label(stage: str, label: str) -> Optional[str]:
     """Jenis label berdasarkan model/kelas asalnya (bukan tebakan klien).
 
     Model "abjad" hanya berisi kelas huruf, model "angka" hanya kelas angka.
+    Model "statis" memuat keduanya, jadi jenisnya ditentukan dari bentuk label.
     Pada model "kata", kelas angka memakai label digit ("1".."19") dan sisanya
     kelas kata — masih berlaku untuk SIBI_kata yang memuat digit.
     """
@@ -110,6 +111,8 @@ def kind_for_label(stage: str, label: str) -> Optional[str]:
         return "huruf"
     if stage == "angka":
         return "angka"
+    if stage == "statis":
+        return "angka" if label.isdigit() else "huruf"
     if stage == "kata":
         return "angka" if label.isdigit() else "kata"
     return None
