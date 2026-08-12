@@ -39,6 +39,19 @@ interface RecognitionResult {
 { "status": "ok", "app": "...", "models_available": ["SIBI_abjad.joblib"], "min_confidence": 0.6 }
 ```
 
+### `GET /health/models`
+Fingerprint model terpasang untuk validasi deploy: checksum, ukuran, mtime per
+berkas model, plus `started_at` proses server (model di-cache di memori, jadi
+deploy valid hanya bila `started_at` > `modified_at` semua model).
+```json
+{
+  "started_at": "2026-08-12T08:44:00+00:00",
+  "models": {
+    "BISINDO_abjad.joblib": { "sha256": "1f2e3d...", "size": 434811, "modified_at": "2026-08-12T08:43:00+00:00" }
+  }
+}
+```
+
 ### `POST /recognize`
 Body: `FramePayload` → Response: `RecognitionResult`.
 Untuk gestur statis (abjad). Satu frame per request.

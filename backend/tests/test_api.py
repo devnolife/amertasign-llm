@@ -60,6 +60,17 @@ def test_health(client):
     assert res.json()["status"] == "ok"
 
 
+def test_health_models_fingerprint(client):
+    res = client.get("/health/models")
+    assert res.status_code == 200
+    body = res.json()
+    assert "started_at" in body
+    for info in body["models"].values():
+        assert len(info["sha256"]) == 16
+        assert info["size"] > 0
+        assert "modified_at" in info
+
+
 def test_recognize_without_model_is_stub(client):
     res = client.post(
         "/recognize",
