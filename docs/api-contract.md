@@ -39,10 +39,12 @@ interface RecognitionResult {
 { "status": "ok", "app": "...", "models_available": ["SIBI_abjad.joblib"], "min_confidence": 0.6 }
 ```
 
-### `GET /health/models`
+### `GET /health/models` (alias: `GET /health?models=1`)
 Fingerprint model terpasang untuk validasi deploy: checksum, ukuran, mtime per
 berkas model, plus `started_at` proses server (model di-cache di memori, jadi
 deploy valid hanya bila `started_at` > `modified_at` semua model).
+Gunakan bentuk query `/health?models=1` bila tunnel publik hanya meneruskan
+path `/health` ke backend.
 ```json
 {
   "started_at": "2026-08-12T08:44:00+00:00",

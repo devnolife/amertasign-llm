@@ -14,23 +14,22 @@ _STARTED_AT = datetime.now(timezone.utc).isoformat()
 
 
 @router.get("/health")
-def health() -> dict:
-    models = sorted(p.name for p in settings.models_dir.glob("*.joblib"))
-    return {
+def health(models: bool = False) -> dict:
+    names = sorted(p.name for p in settings.models_dir.glob("*.joblib"))
+    body = {
         "status": "ok",
         "app": settings.app_name,
-        "models_available": models,
+        "models_available": names,
         "min_confidence": settings.min_confidence,
     }
+    if models:
+        # Fingerprint di bawah path /health agar tetap lolos routing tunnel
+        # publik yang hanya meneruskan path tertentu ke backend.
+        body.update(_models_fingerprint())
+    return body
 
 
-@router.get("/health/models")
-def health_models() -> dict:
-    """Fingerprint model terpasang: checksum + mtime, untuk validasi deploy.
-
-    Server memuat model secara lazy dan me-cache-nya di memori; started_at
-    memastikan berkas di disk tidak lebih baru dari proses yang melayani.
-    """
+def _models_fingerprint() -> dict:
     models = {}
     for p in sorted(settings.models_dir.glob("*.joblib")):
         models[p.name] = {
@@ -41,3 +40,13 @@ def health_models() -> dict:
             ).isoformat(),
         }
     return {"started_at": _STARTED_AT, "models": models}
+
+
+@router.get("/health/models")
+def health_models() -> dict:
+    """Fingerprint model terpasang: checksum + mtime, untuk validasi deploy.
+
+    Server memuat model secara lazy dan me-cache-nya di memori; started_at
+    memastikan berkas di disk tidak lebih baru dari proses yang melayani.
+    """
+    return _models_fingerprint()
