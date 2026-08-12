@@ -68,3 +68,5 @@ amertasign/
 bisindo-training/data/
 bisindo-training/models/*_combined*.joblib
 bisindo-training/models/bisindo_statis.joblib
+# Symlink/salinan aset MediaPipe (unduh via scripts/fetch-assets.sh)
+bisindo-training/models_mp/
