@@ -24,7 +24,7 @@ sys.path.insert(0, str(BASE / "scripts"))
 
 import hand_detector as hd  # noqa: E402
 from hand_detector import HandDetector  # noqa: E402
-from normalize import frame_to_features  # noqa: E402
+from normalize import frame_to_features, resample_sequence  # noqa: E402
 from train import (  # noqa: E402
     _augment,
     _clean_hand_count,
@@ -43,13 +43,82 @@ _calib_lock = threading.Lock()
 _train_lock = threading.Lock()
 
 MODELS = {}
-for cat in ("huruf", "angka"):
+for cat in ("huruf", "angka", "kata"):
     p = BASE / "models" / f"bisindo_{cat}.joblib"
     if p.exists():
         MODELS[cat] = joblib.load(p)
 
+
+def _compute_expected_hands(category: str, min_frac: float = 0.85) -> dict[str, int]:
+    """Hitung jumlah tangan mayoritas per label dari data training (huruf/angka).
+
+    Hanya label dengan konsistensi >= min_frac yang dipakai sbg aturan hint
+    (label dgn distribusi tangan campur aduk, mis. huruf N/P/Y, sengaja
+    dilewati krn tidak cukup jelas mana yg "benar").
+    """
+    manifest_path = BASE / "data" / "landmarks" / category / "manifest.jsonl"
+    if not manifest_path.exists():
+        return {}
+    counts: dict[str, dict[int, int]] = {}
+    for line in manifest_path.open(encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        arr = np.load(BASE / "data" / "landmarks" / category / rec["path"])
+        if arr.ndim != 1:
+            continue
+        pts = arr.reshape(2, 21, 3)
+        n_hands = int((~(pts == 0).all(axis=(1, 2))).sum())
+        counts.setdefault(rec["label"], {}).setdefault(n_hands, 0)
+        counts[rec["label"]][n_hands] += 1
+    out: dict[str, int] = {}
+    for label, dist in counts.items():
+        total = sum(dist.values())
+        n_majority, c_majority = max(dist.items(), key=lambda kv: kv[1])
+        if total > 0 and (c_majority / total) >= min_frac and n_majority > 0:
+            out[label] = n_majority
+    return out
+
+
+# Jumlah tangan yang "diharapkan" per label (huruf/angka), dipakai utk kasih
+# peringatan di live app tanpa mengubah model (hasil diskusi: kelas 2-tangan
+# spt angka 6-9/15-19 sering gagal dideteksi krn tangan kedua tak terlihat
+# kamera). Kata tidak diikutkan krn berbasis gerakan/sekuens, bukan hitungan
+# tangan statis per label.
+EXPECTED_HANDS: dict[str, dict[str, int]] = {
+    cat: _compute_expected_hands(cat) for cat in ("huruf", "angka")
+}
+
 detector = HandDetector()
 detector_lock = threading.Lock()
+
+# Pool detektor thread-local untuk pemrosesan video paralel (server 64 core).
+# Executor GLOBAL agar thread + detektor thread-local-nya hidup antar request
+# (membuat HandDetector itu mahal, ~0.3s per instance).
+from concurrent.futures import ThreadPoolExecutor
+
+_tl = threading.local()
+_KATA_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="kata")
+
+
+def _get_tl_detector() -> HandDetector:
+    det = getattr(_tl, "det", None)
+    if det is None:
+        det = HandDetector()
+        _tl.det = det
+    return det
+
+
+MAX_DETECT_WIDTH = 960  # landmark ternormalisasi 0-1: downscale aman & jauh lebih cepat
+
+
+def _shrink(bgr: np.ndarray) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    if w > MAX_DETECT_WIDTH:
+        s = MAX_DETECT_WIDTH / w
+        return cv2.resize(bgr, (MAX_DETECT_WIDTH, int(h * s)), interpolation=cv2.INTER_AREA)
+    return bgr
 
 
 def _gamma(bgr: np.ndarray, g: float) -> np.ndarray:
@@ -108,35 +177,74 @@ def _result_quality(hands: list[dict]) -> tuple[int, float]:
     return n, sum(h["score"] for h in hands[:n])
 
 
-def detect_hands_best(bgr: np.ndarray) -> tuple[list[dict], float]:
+_last_good = {"vi": 0, "di": 0}  # kombinasi (varian, detektor) sukses terakhir
+
+
+def detect_hands_best(
+    bgr: np.ndarray,
+    det: HandDetector | None = None,
+    remember: bool = True,
+    max_probes: int | None = None,
+) -> tuple[list[dict], float]:
     """Cari hasil deteksi terbaik (maks 2 tangan sah) + info kecerahan.
 
-    detect_bgr lama berhenti pada hasil non-kosong pertama, sehingga tangan
-    ke-2 (angka 11-19) sering tak ditemukan. Di sini semua varian dicoba
-    (termasuk koreksi gamma utk ruangan gelap), hasil di-dedupe, dan tangan
-    ke-2 harus meyakinkan agar tak muncul tangan hantu.
+    Optimasi latensi:
+    - Frame di-downscale ke <=960px (landmark ternormalisasi, akurasi aman).
+    - Kombinasi (varian pra-proses, confidence) yang terakhir sukses dicoba
+      PERTAMA — pose live antar frame koheren, mayoritas frame selesai
+      dalam 1 panggilan detektor (sebelumnya sampai 12).
+    - Grid penuh (equalize + gamma utk ruangan gelap) tetap jadi fallback.
     """
     import mediapipe as mp
 
+    if det is None:
+        det = detector
+    bgr = _shrink(bgr)
     brightness = float(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).mean())
-    variants = [bgr, detector._equalize(bgr)]
+
+    variant_fns = [lambda b: b, det._equalize]
     if brightness < 90:  # ruangan gelap: coba angkat exposure
-        variants.append(_gamma(bgr, 1.8))
-        variants.append(_gamma(bgr, 2.6))
+        variant_fns.append(lambda b: _gamma(b, 1.8))
+        variant_fns.append(lambda b: _gamma(b, 2.6))
+
+    variant_cache: dict[int, "mp.Image"] = {}
+
+    def mp_image(vi: int):
+        if vi not in variant_cache:
+            rgb = cv2.cvtColor(variant_fns[vi](bgr), cv2.COLOR_BGR2RGB)
+            variant_cache[vi] = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        return variant_cache[vi]
+
+    order = [(vi, di) for vi in range(len(variant_fns)) for di in range(len(det._detectors))]
+    lg_vi = min(_last_good["vi"], len(variant_fns) - 1)
+    lg_di = min(_last_good["di"], len(det._detectors) - 1)
+    # Urutkan mulai dari kombinasi favorit, lalu sisa varian favorit, lalu
+    # varian lain — pencarian tangan ke-2 tetap di sekitar varian yang bekerja.
+    order.sort(key=lambda c: (c[0] != lg_vi, c != (lg_vi, lg_di)))
+    if max_probes is not None:
+        order = order[:max_probes]
+
     best: list[dict] = []
     best_q = (0, 0.0)
-    for variant in variants:
-        rgb = cv2.cvtColor(variant, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        for det in detector._detectors:
-            result = det.detect(mp_image)
-            hands = _dedupe_hands(hd._to_hands(result))
-            q = _result_quality(hands)
-            if q > best_q:
-                best_q = q
-                best = hands[: q[0]]
-            if best_q[0] >= 2:
-                return best, brightness
+    best_combo = (lg_vi, lg_di)
+    for pos, (vi, di) in enumerate(order):
+        result = det._detectors[di].detect(mp_image(vi))
+        hands = _dedupe_hands(hd._to_hands(result))
+        q = _result_quality(hands)
+        if q > best_q:
+            best_q = q
+            best = hands[: q[0]]
+            best_combo = (vi, di)
+        if best_q[0] >= 2:
+            if remember:
+                _last_good["vi"], _last_good["di"] = vi, di
+            return best, brightness
+        # Sudah dapat 1 tangan & sudah cek favorit + 2 kombinasi lain:
+        # kemungkinan besar memang gestur 1 tangan — berhenti (hemat latensi).
+        if best_q[0] == 1 and pos >= 3:
+            break
+    if remember and best_q[0] >= 1:
+        _last_good["vi"], _last_good["di"] = best_combo
     return best, brightness
 
 
@@ -238,6 +346,26 @@ async def predict(category: str = Query("huruf"), file: UploadFile = File(...)):
         }
     )
     _save_debug_frame(bgr, top[0]["label"], len(hands))
+
+    # Hint jumlah tangan: beberapa label (mis. angka 6-9/15-19 = 2 tangan)
+    # secara konsisten butuh jumlah tangan tertentu di data training. Kalau
+    # tangan yg terdeteksi live tidak cocok, beri peringatan ke user alih-alih
+    # diam-diam menampilkan tebakan yang kemungkinan salah. Tidak mengubah
+    # model/threshold — murni bantuan UX di sisi app.
+    expected = EXPECTED_HANDS.get(category, {}).get(top[0]["label"])
+    hand_hint = None
+    if expected is not None and expected != len(hands):
+        if expected > len(hands):
+            hand_hint = (
+                f"Gestur '{top[0]['label']}' biasanya pakai {expected} tangan — "
+                "coba tunjukkan kedua tangan ke kamera dengan jelas."
+            )
+        else:
+            hand_hint = (
+                f"Gestur '{top[0]['label']}' biasanya pakai {expected} tangan — "
+                "coba sembunyikan tangan yang tidak dipakai dari frame."
+            )
+
     return {
         "hands_detected": len(hands),
         "handedness": handedness,
@@ -247,6 +375,8 @@ async def predict(category: str = Query("huruf"), file: UploadFile = File(...)):
         "dark": dark,
         "edge": edge,
         "landmarks": lm_pts,
+        "expected_hands": expected,
+        "hand_hint": hand_hint,
     }
 
 
@@ -364,6 +494,110 @@ def calib_retrain(category: str = Query("angka")):
         _train_lock.release()
 
 
+@app.post("/predict_kata")
+async def predict_kata(file: UploadFile = File(...)):
+    """Prediksi Kata dari VIDEO (webm/mp4) — pipeline sama dengan ingest:
+    sampel 32 frame merata -> fitur per frame (frame tanpa tangan = nol) ->
+    resample ke seq_len -> flatten -> predict_proba.
+
+    Deteksi frame diparalelkan (ThreadPoolExecutor + detektor thread-local);
+    MediaPipe C++ melepas GIL sehingga thread efektif di server multi-core.
+    """
+    if "kata" not in MODELS:
+        return JSONResponse({"error": "model kata tidak tersedia"}, status_code=400)
+    t0 = time.time()
+    data = await file.read()
+    suffix = Path(file.filename or "rec.webm").suffix or ".webm"
+    tmp = DEBUG_DIR / f"kata_upload_{int(t0 * 1000)}{suffix}"
+    tmp.write_bytes(data)
+
+    cap = cv2.VideoCapture(str(tmp))
+    if not cap.isOpened():
+        tmp.unlink(missing_ok=True)
+        return JSONResponse({"error": "video tidak bisa dibaca"}, status_code=400)
+
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    max_frames = 32
+    if total > 0 and total > max_frames:
+        idx_set = set(
+            np.linspace(0, total - 1, num=max_frames).round().astype(int).tolist()
+        )
+    else:
+        idx_set = None  # baca semua (webm sering tanpa metadata frame count)
+
+    frames: list[np.ndarray] = []
+    frame_no = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if idx_set is None or frame_no in idx_set:
+            frames.append(_shrink(frame))
+        frame_no += 1
+    cap.release()
+    tmp.unlink(missing_ok=True)
+
+    # webm tanpa frame count: subsample merata bila kebanyakan frame
+    if idx_set is None and len(frames) > max_frames:
+        pick = np.linspace(0, len(frames) - 1, num=max_frames).round().astype(int)
+        frames = [frames[i] for i in pick]
+    read = len(frames)
+
+    def _proc(frame: np.ndarray) -> np.ndarray | None:
+        det = _get_tl_detector()
+        hands, _ = detect_hands_best(frame, det=det, remember=False, max_probes=6)
+        hands = _fix_handedness(hands)
+        if not hands:
+            return None
+        return frame_to_features(hands)
+
+    from concurrent.futures import ThreadPoolExecutor  # noqa: F401 (kompat)
+
+    results = list(_KATA_POOL.map(_proc, frames))
+
+    detected = sum(1 for r in results if r is not None)
+    zero = np.zeros(126, dtype=np.float32)
+    feats = [r if r is not None else zero for r in results]
+
+    if not feats or detected == 0:
+        _log_prediction({"cat": "kata", "frames": read, "hands_frames": 0, "top": []})
+        return {
+            "frames": read,
+            "hands_frames": 0,
+            "label": None,
+            "confidence": 0.0,
+            "top3": [],
+            "ms": int((time.time() - t0) * 1000),
+        }
+
+    bundle = MODELS["kata"]
+    seq_len = bundle.get("seq_len", 16)
+    seq = resample_sequence(np.stack(feats), seq_len).reshape(1, -1)
+    clf = bundle["clf"]
+    labels = [str(x) for x in bundle["labels"]]
+    proba = clf.predict_proba(seq)[0]
+    order = np.argsort(proba)[::-1]
+    top = [{"label": labels[i], "confidence": round(float(proba[i]), 4)} for i in order[:5]]
+    elapsed_ms = int((time.time() - t0) * 1000)
+    _log_prediction(
+        {
+            "cat": "kata",
+            "frames": read,
+            "hands_frames": detected,
+            "ms": elapsed_ms,
+            "top": [[t["label"], t["confidence"]] for t in top[:3]],
+        }
+    )
+    return {
+        "frames": read,
+        "hands_frames": detected,
+        "label": top[0]["label"],
+        "confidence": top[0]["confidence"],
+        "top3": top,
+        "ms": elapsed_ms,
+    }
+
+
 PAGE = """<!doctype html>
 <html lang="id">
 <head>
@@ -398,10 +632,12 @@ PAGE = """<!doctype html>
     <select id="category">
       <option value="huruf" selected>Huruf (A–Z)</option>
       <option value="angka">Angka (1–19)</option>
+      <option value="kata">Kata (gerakan)</option>
     </select>
   </label>
   <button id="toggle">Mulai Kamera</button>
-  <label>atau upload: <input type="file" id="upload" accept="image/*"></label>
+  <button id="recBtn" style="display:none">🔴 Rekam Gerakan (3 dtk)</button>
+  <label id="uploadLbl">atau upload: <input type="file" id="upload" accept="image/*"></label>
 </div>
 <div class="videowrap">
   <video id="video" width="640" height="480" autoplay playsinline muted></video>
@@ -441,15 +677,35 @@ const toggleBtn = document.getElementById('toggle');
 const rawEl = document.getElementById('raw');
 const handsEl = document.getElementById('hands');
 const warnEl = document.getElementById('warn');
+const recBtn = document.getElementById('recBtn');
+const uploadEl = document.getElementById('upload');
 let stream = null, timer = null, busy = false;
 let ema = {};            // Temporal smoothing: EMA skor per label
-const EMA_ALPHA = 0.25;
+const EMA_ALPHA = 0.35;  // responsif (~3-5 frame utk stabil)
 const MISS_DECAY = 0.7;
 
 catEl.onchange = () => {
   document.getElementById('mode').textContent = catEl.options[catEl.selectedIndex].text.split(' ')[0];
   ema = {};
+  applyMode();
 };
+
+function applyMode() {
+  const kata = catEl.value === 'kata';
+  recBtn.style.display = kata ? '' : 'none';
+  recBtn.disabled = !stream;
+  uploadEl.accept = kata ? 'video/*' : 'image/*';
+  resultEl.style.fontSize = '';
+  if (kata) {
+    if (timer) { clearInterval(timer); timer = null; }
+    statusEl.textContent = stream
+      ? 'Mode Kata: klik "Rekam Gerakan", peragakan 1 kata selama 3 detik.'
+      : 'Mode Kata: nyalakan kamera, lalu klik "Rekam Gerakan". Atau upload video.';
+  } else if (stream && !timer) {
+    timer = setInterval(captureAndSend, 200);
+    statusEl.textContent = 'Kamera aktif — tahan pose ±1 detik.';
+  }
+}
 
 toggleBtn.onclick = async () => {
   if (stream) { stop(); return; }
@@ -465,8 +721,9 @@ toggleBtn.onclick = async () => {
     ema = {};
     toggleBtn.textContent = 'Stop Kamera';
     statusEl.textContent = 'Kamera aktif — tahan pose ±1 detik. Preview di-mirror seperti cermin.';
-    timer = setInterval(captureAndSend, 250);
+    if (catEl.value !== 'kata') timer = setInterval(captureAndSend, 200);
     calibBtn.disabled = false;
+    applyMode();
   } catch (e) { statusEl.textContent = 'Gagal akses kamera: ' + e.message; }
 };
 
@@ -480,6 +737,7 @@ function stop() {
   overlay.getContext('2d').clearRect(0, 0, overlay.width, overlay.height);
   handsEl.textContent = ''; warnEl.textContent = '';
   calibBtn.disabled = true;
+  recBtn.disabled = true;
 }
 
 function captureAndSend() {
@@ -525,6 +783,7 @@ function setWarn(j) {
   const w = [];
   if (j.dark) w.push('💡 TERLALU GELAP — nyalakan lampu / hadap cahaya');
   if (j.edge) w.push('⚠ tangan terpotong tepi frame — mundur sedikit');
+  if (j.hand_hint) w.push('🖐 ' + j.hand_hint);
   warnEl.textContent = w.join('   ');
 }
 
@@ -575,7 +834,67 @@ async function sendBlob(blob, live) {
 
 document.getElementById('upload').onchange = async (e) => {
   const f = e.target.files[0];
-  if (f) { statusEl.textContent = 'Memprediksi dari file: ' + f.name; await sendBlob(f, false); }
+  if (!f) return;
+  if (catEl.value === 'kata') {
+    statusEl.textContent = 'Memproses video kata: ' + f.name + '...';
+    await sendKataVideo(f);
+  } else {
+    statusEl.textContent = 'Memprediksi dari file: ' + f.name;
+    await sendBlob(f, false);
+  }
+  e.target.value = '';
+};
+
+// ===== Mode Kata: rekam video 3 detik lalu kirim =====
+async function sendKataVideo(blob) {
+  const fd = new FormData();
+  fd.append('file', blob, blob.name || 'rec.webm');
+  recBtn.disabled = !stream ? true : false;
+  try {
+    const r = await fetch('/predict_kata', { method: 'POST', body: fd });
+    if (!r.ok) { statusEl.textContent = 'Server error ' + r.status; return; }
+    const j = await r.json();
+    handsEl.textContent = '';
+    if (!j.label) {
+      resultEl.textContent = '–';
+      confEl.textContent = 'tangan tidak terdeteksi di video';
+      top3El.textContent = ''; rawEl.textContent = '';
+      statusEl.textContent = 'Coba lagi: pastikan terang & kedua tangan terlihat.';
+      return;
+    }
+    resultEl.textContent = j.label;
+    resultEl.style.fontSize = j.label.length > 8 ? '3rem' : '';
+    confEl.textContent = 'confidence ' + (j.confidence * 100).toFixed(1) + '%  ·  '
+      + j.hands_frames + '/' + j.frames + ' frame bertangan  ·  ' + ((j.ms || 0) / 1000).toFixed(1) + ' dtk';
+    top3El.textContent = 'top: ' + j.top3.slice(0, 3).map(t => t.label + ' ' + (t.confidence * 100).toFixed(0) + '%').join('  ');
+    rawEl.textContent = '';
+    statusEl.textContent = 'Selesai. Rekam lagi untuk kata lain.';
+  } catch (e) { statusEl.textContent = 'Error: ' + e.message; }
+}
+
+recBtn.onclick = () => {
+  if (!stream) { statusEl.textContent = 'Nyalakan kamera dulu.'; return; }
+  const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8') ? 'video/webm;codecs=vp8' : 'video/webm';
+  const rec = new MediaRecorder(stream, { mimeType: mime });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = async () => {
+    recBtn.textContent = '🔴 Rekam Gerakan (3 dtk)';
+    statusEl.textContent = 'Mengirim & memproses...';
+    await sendKataVideo(new Blob(chunks, { type: 'video/webm' }));
+    recBtn.disabled = false;
+  };
+  recBtn.disabled = true;
+  resultEl.textContent = '–'; confEl.textContent = ''; top3El.textContent = '';
+  let left = 3;
+  recBtn.textContent = '⏺ Merekam... ' + left;
+  const cd = setInterval(() => {
+    left--;
+    if (left > 0) recBtn.textContent = '⏺ Merekam... ' + left;
+    else { clearInterval(cd); rec.stop(); }
+  }, 1000);
+  statusEl.textContent = 'MEREKAM — peragakan gerakan kata sekarang!';
+  rec.start();
 };
 
 // ===== Kalibrasi =====
