@@ -56,3 +56,9 @@ data/mobile.db-wal
 
 # repo terpisah (devnolife/amertasign)
 amertasign/
+
+# Aset MediaPipe untuk pipeline training (unduh via scripts/fetch-assets.sh)
+bisindo-training/models_mp/
+
+# Tangkapan frame & log debug webtest (artefak runtime)
+bisindo-training/webtest/debug/

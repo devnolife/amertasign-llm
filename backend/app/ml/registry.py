@@ -25,6 +25,8 @@ import joblib
 import numpy as np
 
 from app.config import settings
+from app.ml.hand_hints import expected_hands, hand_hint
+from app.ml.hand_hints import reload_rules as reload_hand_rules
 from app.ml.hand_quality import clean_hands
 from app.ml.normalize import (
     frame_to_features,
@@ -63,6 +65,7 @@ def reload_models() -> None:
     """Kosongkan cache agar model terbaru dimuat ulang (dipakai setelah training)."""
     with _lock:
         _cache.clear()
+    reload_hand_rules()
 
 
 def predict_frame(payload: FramePayload, top_k: int = 3) -> RecognitionResult:
@@ -95,18 +98,21 @@ def predict_frame(payload: FramePayload, top_k: int = 3) -> RecognitionResult:
     hands = clean_hands(list(payload.hands))
     features = frame_to_features(hands, max_hands=max_hands).reshape(1, -1)
     return _predict_with_bundle(
-        bundle, features, payload.mode, payload.stage, top_k
+        bundle, features, payload.mode, payload.stage, top_k, hands_detected=len(hands)
     )
 
 
 def kind_for_label(stage: str, label: str) -> Optional[str]:
     """Jenis label berdasarkan model/kelas asalnya (bukan tebakan klien).
 
-    Model "abjad" hanya berisi kelas huruf; pada model "kata", kelas angka
-    memakai label digit ("1".."19") dan sisanya kelas kata.
+    Model "abjad" hanya berisi kelas huruf, model "angka" hanya kelas digit;
+    pada model "kata", kelas angka memakai label digit ("1".."19") dan sisanya
+    kelas kata.
     """
     if stage == "abjad":
         return "huruf"
+    if stage == "angka":
+        return "angka"
     if stage == "kata":
         return "angka" if label.isdigit() else "kata"
     return None
@@ -154,6 +160,7 @@ def _predict_with_bundle(
     mode: str,
     stage: str,
     top_k: int,
+    hands_detected: Optional[int] = None,
 ) -> RecognitionResult:
     clf = bundle["clf"]
     labels = bundle["labels"]
@@ -170,6 +177,13 @@ def _predict_with_bundle(
 
     best = candidates[0]
     passed = best.confidence >= settings.min_confidence
+    # Hint jumlah tangan: murni bantuan UX, tidak mengubah model/threshold.
+    expected = expected_hands(mode, stage, best.label)
+    hint = (
+        hand_hint(expected, hands_detected, best.label)
+        if hands_detected is not None
+        else None
+    )
     return RecognitionResult(
         text=best.label if passed else "",
         kind=best.kind if passed else None,
@@ -179,6 +193,9 @@ def _predict_with_bundle(
         stage=stage,
         model_loaded=True,
         note=None if passed else "Isyarat belum dikenali, coba ulangi.",
+        hands_detected=hands_detected,
+        expected_hands=expected,
+        hand_hint=hint,
     )
 
 
@@ -212,6 +229,7 @@ def predict_sequence(payload: SequencePayload, top_k: int = 3) -> RecognitionRes
     features = sequence_feature_vector(
         cleaned_frames, max_hands=max_hands, seq_len=seq_len
     ).reshape(1, -1)
+    detected = max((len(frame) for frame in cleaned_frames), default=0)
     return _predict_with_bundle(
-        bundle, features, payload.mode, payload.stage, top_k
+        bundle, features, payload.mode, payload.stage, top_k, hands_detected=detected
     )

@@ -10,7 +10,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 Mode = Literal["BISINDO", "SIBI"]
-Stage = Literal["abjad", "kata", "kalimat", "auto"]
+Stage = Literal["abjad", "angka", "kata", "kalimat", "auto"]
 # Jenis label hasil pengenalan, ditentukan server dari model/kelas asal.
 Kind = Literal["huruf", "angka", "kata"]
 Handedness = Literal["Left", "Right"]
@@ -79,3 +79,9 @@ class RecognitionResult(BaseModel):
     kind: Optional[Kind] = None
     # Rangkaian gerakan bila rekaman berisi beberapa isyarat berurutan (additive).
     segments: Optional[list[Segment]] = None
+    # Jumlah tangan yang terdeteksi pada frame/urutan yang diproses.
+    hands_detected: Optional[int] = None
+    # Jumlah tangan yang biasanya dipakai label ini menurut data training.
+    expected_hands: Optional[int] = None
+    # Peringatan bila jumlah tangan terdeteksi tidak sesuai harapan.
+    hand_hint: Optional[str] = None

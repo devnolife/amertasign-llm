@@ -6,7 +6,7 @@ Base URL dev: `http://localhost:8000`
 
 ```ts
 type Mode  = "BISINDO" | "SIBI";
-type Stage = "abjad" | "kata" | "kalimat";
+type Stage = "abjad" | "angka" | "kata" | "kalimat";
 
 interface Landmark { x: number; y: number; z: number }
 interface HandLandmarks {
@@ -29,6 +29,9 @@ interface RecognitionResult {
   stage: Stage;
   model_loaded: boolean;   // false bila model untuk (mode,stage) belum dilatih
   note?: string;
+  hands_detected?: number; // jumlah tangan yang dipakai saat prediksi
+  expected_hands?: number; // jumlah tangan lazim label ini menurut data training
+  hand_hint?: string;      // peringatan bila jumlah tangan tidak sesuai (UX saja)
 }
 ```
 
@@ -42,6 +45,11 @@ interface RecognitionResult {
 ### `POST /recognize`
 Body: `FramePayload` → Response: `RecognitionResult`.
 Untuk gestur statis (abjad). Satu frame per request.
+
+Aturan `expected_hands`/`hand_hint` dibaca dari `models/{mode}_expected_hands.json`
+(dihasilkan `bisindo-training/export_expected_hands.py`, hanya label dengan
+konsistensi jumlah tangan ≥85% di data training). Murni bantuan UX — model dan
+ambang keyakinan tidak diubah.
 
 ### `WS /ws/recognize`
 Streaming low-latency untuk real-time.
@@ -83,7 +91,7 @@ Statistik sampel terkumpul: `{ total, counts: { mode: { stage: { label: n } } } 
 ### `POST /train`
 Latih classifier abjad/kata dari sampel terkumpul.
 ```ts
-// body: { mode: Mode, stage?: "abjad"|"kata", augment_times?: number }
+// body: { mode: Mode, stage?: "abjad"|"angka"|"kata", augment_times?: number }
 interface TrainResult {
   mode: Mode; stage: Stage; labels: string[];
   n_samples: number; n_classes: number;
@@ -91,7 +99,7 @@ interface TrainResult {
   model_path: string; note?: string;
 }
 ```
-- `stage="abjad"` → classifier statis (fitur 1 frame).
+- `stage="abjad"` / `stage="angka"` → classifier statis (fitur 1 frame).
 - `stage="kata"` → classifier urutan (resample ke `seq_len`, lalu flatten).
 
 ### `GET /train/confusion?mode=&stage=`

@@ -131,20 +131,26 @@ def _augment(X: np.ndarray, y: list[str], times: int, sigma: float, n_blocks_dim
     return np.concatenate(parts, axis=0), labels
 
 
-def _hand_invariant_expand(X: np.ndarray, y: list[str]) -> tuple[np.ndarray, list[str]]:
-    """Perluas data statis (126,) dengan varian swap-slot & mirror agar model
-    invarian terhadap penukaran tangan Kiri/Kanan.
+def _hand_invariant_expand(X: np.ndarray, y: list[str], mirror: bool = True) -> tuple[np.ndarray, list[str]]:
+    """Perluas data statis (126,) dengan varian swap-slot (opsional + mirror)
+    agar model invarian terhadap penukaran tangan Kiri/Kanan.
 
     Alasan: pada live inference (webcam) MediaPipe kerap menukar label
     handedness, dan user bisa memakai tangan kebalikan dari dataset —
     semantik isyarat tidak berubah, jadi model tidak boleh sensitif.
     Varian: (a) swap slot [L,R]; (b) mirror penuh (swap slot + negasi x).
+
+    `mirror=False` (mode "swap") dipakai untuk kategori yang punya pasangan
+    kelas saling bercermin — pada huruf BISINDO, varian mirror menabrakkan
+    kelas seperti M/X, Q/O, G/J sehingga akurasi justru turun.
     """
     n, d = X.shape
     if d != 126:
         return X, y
     pts = X.reshape(n, 2, 21, 3)
     swapped = pts[:, ::-1, :, :].reshape(n, d).astype(np.float32).copy()
+    if not mirror:
+        return np.concatenate([X, swapped], axis=0), list(y) * 2
     mirrored = pts[:, ::-1, :, :].copy()
     mirrored[..., 0] *= -1.0
     mirrored = mirrored.reshape(n, d).astype(np.float32)
@@ -230,6 +236,16 @@ def main() -> int:
         "terhadap penukaran tangan Kiri/Kanan saat live inference",
     )
     ap.add_argument(
+        "--invariance",
+        choices=["none", "swap", "swap+mirror"],
+        default=None,
+        help="mode invarian tangan (kategori statis). 'swap' hanya menukar slot "
+        "[Kiri,Kanan]; 'swap+mirror' juga menambah varian cermin. Huruf BISINDO "
+        "punya pasangan kelas yang saling bercermin (M/X, Q/O, G/J) sehingga "
+        "'swap' lebih akurat, sedangkan angka aman dengan 'swap+mirror'. "
+        "Default mengikuti --hand-invariant.",
+    )
+    ap.add_argument(
         "--clean-hands",
         action="store_true",
         help="buang sampel statis yang jumlah tangannya menyimpang dari "
@@ -263,8 +279,13 @@ def main() -> int:
         # model final: pakai seluruh data agar varian sesi terbaru ikut terlatih
         X_train = X
         y_train = list(y)
-    if args.hand_invariant and args.category != "kata":
-        X_train, y_train_list = _hand_invariant_expand(X_train, list(y_train))
+    invariance = args.invariance
+    if invariance is None:
+        invariance = "swap+mirror" if args.hand_invariant else "none"
+    if invariance != "none" and args.category != "kata":
+        X_train, y_train_list = _hand_invariant_expand(
+            X_train, list(y_train), mirror=invariance == "swap+mirror"
+        )
         y_train = y_train_list
     X_train_aug, y_train_aug = _augment(X_train, list(y_train), args.augment_times, args.augment_sigma, 63)
 

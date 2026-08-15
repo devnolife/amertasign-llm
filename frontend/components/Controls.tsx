@@ -6,6 +6,7 @@ import type { SocketStatus } from "@/lib/api";
 const MODES: Mode[] = ["BISINDO", "SIBI"];
 const STAGES: { value: Stage; label: string }[] = [
   { value: "abjad", label: "Abjad" },
+  { value: "angka", label: "Angka" },
   { value: "kata", label: "Kata" },
   { value: "kalimat", label: "Kalimat" },
 ];

@@ -64,6 +64,20 @@ export default function RecognitionPanel({
         </div>
       )}
 
+      {result?.hand_hint && (
+        <div
+          className="flex items-start gap-2 rounded-xl p-3 text-sm"
+          style={{
+            border: "1px solid rgba(56,189,248,0.25)",
+            background: "rgba(8,47,73,0.35)",
+            color: "#bae6fd",
+          }}
+        >
+          <span aria-hidden>🖐</span>
+          <span>{result.hand_hint}</span>
+        </div>
+      )}
+
       {result && !modelLoaded && (
         <div
           className="rounded-xl p-3 text-sm"
