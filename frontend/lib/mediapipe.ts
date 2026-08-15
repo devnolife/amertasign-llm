@@ -21,6 +21,10 @@ function getVisionFileset() {
 }
 
 // numHands=2 agar BISINDO (dua tangan) tertangani; SIBI cukup memakai salah satu.
+// Ambang deteksi diturunkan dari default (0.5) karena jalur ingest dataset
+// memakai detektor dengan fallback confidence sampai 0.15: dengan ambang default
+// tangan ke-2 pada gestur dua tangan kerap tidak terdeteksi, sehingga fitur
+// masuk sebagai gestur satu tangan dan salah diklasifikasi.
 export async function createHandLandmarker(
   numHands = 2,
   delegate: "GPU" | "CPU" = "GPU",
@@ -33,6 +37,9 @@ export async function createHandLandmarker(
     },
     runningMode: "VIDEO",
     numHands,
+    minHandDetectionConfidence: 0.3,
+    minHandPresenceConfidence: 0.3,
+    minTrackingConfidence: 0.3,
   });
 }
 

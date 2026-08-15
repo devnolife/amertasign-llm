@@ -1,7 +1,7 @@
 // Tipe bersama yang mencerminkan kontrak backend (lihat docs/api-contract.md).
 
 export type Mode = "BISINDO" | "SIBI";
-export type Stage = "abjad" | "kata" | "kalimat";
+export type Stage = "abjad" | "angka" | "kata" | "kalimat";
 export type Handedness = "Left" | "Right";
 
 export interface Landmark {
@@ -36,10 +36,14 @@ export interface RecognitionResult {
   stage: Stage;
   model_loaded: boolean;
   note?: string;
+  hands_detected?: number | null;
+  expected_hands?: number | null;
+  hand_hint?: string | null;
 }
 
 export const STAGE_LABELS: Record<Stage, string> = {
   abjad: "Abjad",
+  angka: "Angka",
   kata: "Kata",
   kalimat: "Kalimat",
 };

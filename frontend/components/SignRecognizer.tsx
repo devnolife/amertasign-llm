@@ -23,6 +23,9 @@ import type { HandLandmarks, Mode, RecognitionResult, Stage } from "@/lib/types"
 // Jendela majority-vote agar hasil abjad live tidak berkedip antar-huruf.
 const SMOOTH_WINDOW = 5;
 
+// Tahap gestur statis (per-frame): huruf & angka. Kata/kalimat bersifat dinamis.
+const isStaticStage = (stage: Stage) => stage === "abjad" || stage === "angka";
+
 export default function SignRecognizer() {
   const [mode, setMode] = useState<Mode>("BISINDO");
   const [stage, setStage] = useState<Stage>("abjad");
@@ -56,10 +59,10 @@ export default function SignRecognizer() {
     setCapturing(false);
   }, []);
 
-  // Stabilkan hasil streaming abjad: tampilkan label mayoritas dari beberapa
-  // frame terakhir (mengurangi kedipan antar-huruf saat transisi pose).
+  // Stabilkan hasil streaming statis (abjad/angka): tampilkan label mayoritas
+  // dari beberapa frame terakhir (mengurangi kedipan antar-label saat transisi).
   const handleStreamResult = useCallback((res: RecognitionResult) => {
-    if (stageRef.current !== "abjad" || !res.model_loaded || !res.text) {
+    if (!isStaticStage(stageRef.current) || !res.model_loaded || !res.text) {
       smoothBufRef.current = [];
       setResult(res);
       return;
@@ -87,6 +90,10 @@ export default function SignRecognizer() {
       ...res,
       text: bestLabel,
       confidence: best.count > 0 ? best.confSum / best.count : res.confidence,
+      // Hint dihitung server untuk label frame terakhir; sembunyikan bila
+      // label yang ditampilkan (hasil majority-vote) berbeda.
+      expected_hands: bestLabel === res.text ? res.expected_hands : null,
+      hand_hint: bestLabel === res.text ? res.hand_hint : null,
     });
   }, []);
 
@@ -125,8 +132,8 @@ export default function SignRecognizer() {
     (hands: HandLandmarks[], now: number) => {
       const currentStage = stageRef.current;
 
-      // Mode abjad: streaming per-frame via WebSocket.
-      if (currentStage === "abjad") {
+      // Tahap statis (abjad/angka): streaming per-frame via WebSocket.
+      if (isStaticStage(currentStage)) {
         if (now - lastSendRef.current < SEND_INTERVAL_MS) return;
         lastSendRef.current = now;
         socketRef.current?.send({
