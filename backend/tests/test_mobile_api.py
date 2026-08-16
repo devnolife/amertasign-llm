@@ -462,6 +462,37 @@ def test_text_to_sign_exact_and_spelling(client: TestClient) -> None:
     assert len(result["units"][0]["description"]) <= 61
 
 
+def test_text_to_sign_phrase_inside_sentence(client: TestClient) -> None:
+    """Frasa multi-kata pada kamus dicocokkan di dalam kalimat, bukan dieja."""
+    _seed_translate_entries()
+    import app.mobile.db as db
+    from app.mobile.models import DictionaryEntry
+
+    with db.SessionLocal() as session:
+        session.add(
+            DictionaryEntry(
+                id="phrase-terima-kasih",
+                word="Terima Kasih",
+                category="kata_umum",
+                type="bisindo",
+                description="Gerakan terima kasih",
+                image_url="/api/v1/media/bisindo/kata/terima-kasih.jpg",
+                video_url="/api/v1/media/bisindo/kata/terima-kasih.mp4",
+            )
+        )
+        session.commit()
+
+    res = client.post(
+        "/api/v1/translate/text-to-sign",
+        json={"text": "terima kasih makan abc", "signLanguageType": "bisindo"},
+    )
+    assert res.status_code == 200, res.text
+    units = res.json()["data"]["units"]
+    assert [unit["word"] for unit in units] == ["Terima Kasih", "Makan", "A", "B", "C"]
+    assert units[0]["matchType"] == "exact"
+    assert units[0]["token"] == "terima kasih"
+
+
 def test_text_to_sign_avatar_fallback_and_extra_fields(client: TestClient) -> None:
     _seed_translate_entries()
 

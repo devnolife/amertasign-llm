@@ -202,12 +202,27 @@ def text_to_sign(
     else:
         units = []
         unmatched = []
-        for token in _TOKEN_RE.findall(clean_text):
-            entry = by_word.get(token.casefold())
+        tokens = _TOKEN_RE.findall(clean_text)
+        max_phrase_words = max((len(word.split()) for word in by_word), default=1)
+        index = 0
+        while index < len(tokens):
+            # Cocokkan frasa terpanjang lebih dulu (mis. "terima kasih")
+            # sebelum jatuh ke kata tunggal.
+            entry = None
+            span = 1
+            for size in range(min(max_phrase_words, len(tokens) - index), 0, -1):
+                candidate = " ".join(tokens[index : index + size])
+                entry = by_word.get(candidate.casefold())
+                if entry:
+                    span = size
+                    break
             if entry:
-                units.append(build_unit(entry, token, "exact"))
+                units.append(build_unit(entry, " ".join(tokens[index : index + span]), "exact"))
+                index += span
                 continue
 
+            token = tokens[index]
+            index += 1
             # Fallback finger-spelling untuk kata yang belum ada di kamus.
             spelled = False
             for character in token:

@@ -17,6 +17,7 @@ Jalankan dari folder backend/:
     .venv/bin/python scripts/normalize_sign_media.py            # semua video
     .venv/bin/python scripts/normalize_sign_media.py --dry-run  # pratinjau
     .venv/bin/python scripts/normalize_sign_media.py --force    # paksa ulang
+    .venv/bin/python scripts/normalize_sign_media.py --jobs 4   # paralel
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -230,6 +232,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="proses ulang semua video")
     parser.add_argument("--dry-run", action="store_true", help="tampilkan rencana tanpa menulis")
+    parser.add_argument(
+        "--jobs", type=int, default=1, help="jumlah video diproses paralel (default: 1)"
+    )
     parser.add_argument("paths", nargs="*", help="file .mp4 tertentu (default: semua)")
     args = parser.parse_args()
 
@@ -245,8 +250,15 @@ def main() -> None:
     )
     print(f"Menormalkan {len(videos)} video di {root}")
     stats: Counter[str] = Counter()
-    for video in videos:
-        stats[process(video, force=args.force, dry_run=args.dry_run)] += 1
+    if args.jobs > 1:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for result in pool.map(
+                lambda video: process(video, force=args.force, dry_run=args.dry_run), videos
+            ):
+                stats[result] += 1
+    else:
+        for video in videos:
+            stats[process(video, force=args.force, dry_run=args.dry_run)] += 1
 
     print(f"Hasil: {dict(stats)}")
     if not args.dry_run:

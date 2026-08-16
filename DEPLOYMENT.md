@@ -137,6 +137,23 @@ cd backend
 Skrip menolak menimpa bila dimensi fitur tidak cocok dengan
 `app/ml/normalize.py`, dan mencadangkan model lama sebagai `*.joblib.bak-<stamp>`.
 
+## Media kamus mobile (peraga BISINDO)
+
+Video peraga per avatar bersumber dari dataset `data/kamus/` (tracked di git)
+dan disajikan dari `data/public/sign_media/` (tidak di-git). Setelah
+`data/kamus/` berubah, jalankan di server berperan `mobile`/`all` dari root
+repositori:
+
+```bash
+backend/.venv/bin/python scripts/import_kamus_sign_media.py        # salin + slug
+cd backend && .venv/bin/python scripts/normalize_sign_media.py --jobs 4 && cd ..
+backend/.venv/bin/python scripts/import_kamus_sign_media.py --thumbs  # thumbnail + sync DB
+```
+
+Butuh `ffmpeg`/`ffprobe` di PATH. Proses idempoten: video yang sudah pernah
+diimpor/dinormalisasi dilewati; tabel `dictionary_entries` + `sign_media`
+tersinkron otomatis di akhir (juga saat startup backend).
+
 ## Tes
 
 ```bash
