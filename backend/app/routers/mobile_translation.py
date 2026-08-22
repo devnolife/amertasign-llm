@@ -294,10 +294,8 @@ def sign_to_text(file: UploadedMedia, stage: RecognitionStage = "abjad") -> dict
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     if content_type and content_type != "application/octet-stream" and content_type not in ALLOWED_MIME:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Format media tidak didukung. Gunakan JPG/PNG atau MP4.")
-    if stage in {"abjad", "angka"} and suffix not in image_extensions:
-        raise ApiError(
-            400, "STAGE_MEDIA_MISMATCH", f"Mode {stage} membutuhkan gambar."
-        )
+    # Stage abjad/angka menerima gambar (satu pose) MAUPUN video (rangkaian pose;
+    # seluruh frame dianalisis server — lihat _static_video_result).
     if stage == "kata" and suffix not in video_extensions:
         raise ApiError(400, "STAGE_MEDIA_MISMATCH", "Mode kata membutuhkan video.")
 

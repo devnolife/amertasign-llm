@@ -32,6 +32,19 @@ class Settings(BaseSettings):
 
     # Ambang batas confidence minimum agar prediksi ditampilkan
     min_confidence: float = 0.6
+    # Ambang khusus stage kata. Diagnosis E4 (21 Agu): pada 11 kata "tidak
+    # terdeteksi", model benar dgn PD 0.99 di landmark dataset dan lolos uji
+    # ketahanan — gejala live cocok dgn prediksi BENAR yang PD-nya jatuh di
+    # 0.45-0.6 lalu disembunyikan ambang 0.6. Kata punya 63 kelas (vs 26
+    # huruf) sehingga PD wajar lebih rendah; spesialis & swap-TTA juga
+    # meratakan distribusi. Tetap di atas tebakan acak (1/63 = 0.016).
+    min_confidence_kata: float = 0.45
+
+    # Perekam payload kata utk diagnosis live-vs-dataset (E4). Bila aktif,
+    # setiap panggilan /recognize_sequence stage kata disimpan ke
+    # data/live_payloads/ (JSON: frames mentah + hasil + PD). Dimatikan
+    # default supaya produksi tidak menulis berkas.
+    record_kata_payloads: bool = False
 
     # Konfigurasi LLM (dipakai pada tahap kalimat / Fase 5) — pluggable
     llm_provider: str = "stub"  # stub | openai-compatible

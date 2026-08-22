@@ -48,6 +48,11 @@ def _require_hand_model() -> Path:
 # Confidence bertingkat untuk gambar sulit; 0.5 adalah bawaan MediaPipe.
 _DETECT_CONFIDENCES = (0.5, 0.3, 0.15)
 
+# Video sulit (motion blur, cahaya kurang): pass standar bisa kehilangan
+# mayoritas frame. Bila rasio frame bertangan < ambang ini, deteksi diulang
+# dengan confidence longgar (lalu + perataan kontras); hasil terbaik dipakai.
+_VIDEO_RETRY_RATIO = 0.25
+
 
 def _equalize(bgr):
     """Ratakan histogram kanal luminance agar tangan lebih kontras."""
@@ -101,23 +106,14 @@ def _to_hands(result) -> list[dict]:
     return clean_hands(hands)
 
 
-def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
-    """Landmark tangan dari satu gambar, dengan fallback bila deteksi gagal.
+def _detect_frame_hands(frame, num_hands: int) -> list[dict]:
+    """Deteksi satu frame BGR dengan tangga retry (confidence longgar + kontras).
 
-    Foto kiriman pengguna sering sulit: cahaya kurang, kontras rendah, atau
-    tangan kecil di frame. Pada confidence bawaan MediaPipe banyak yang gagal
-    total sehingga aplikasi hanya membalas "Tidak ada tangan terdeteksi".
-    Karena itu deteksi diulang dengan confidence lebih longgar dan versi yang
-    kontrasnya diratakan — mengikuti pipeline ingest bisindo-training. Percobaan
-    tambahan hanya berjalan ketika percobaan sebelumnya gagal, jadi gambar yang
-    mudah tetap secepat sebelumnya.
+    Urutan sama dengan pipeline ingest bisindo-training: varian asli lalu
+    equalize, masing-masing dgn confidence menurun. Berhenti begitu ada tangan.
     """
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
     model_path = _require_hand_model()
-    frame = cv2.imread(str(path))
-    if frame is None:
-        raise ValueError("Gambar tidak dapat dibaca.")
-
     for variant in (frame, _equalize(frame)):
         rgb = cv2.cvtColor(variant, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -135,6 +131,24 @@ def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
             if hands:
                 return hands
     return []
+
+
+def image_hands(path: Path, num_hands: int = 2) -> list[dict]:
+    """Landmark tangan dari satu gambar, dengan fallback bila deteksi gagal.
+
+    Foto kiriman pengguna sering sulit: cahaya kurang, kontras rendah, atau
+    tangan kecil di frame. Pada confidence bawaan MediaPipe banyak yang gagal
+    total sehingga aplikasi hanya membalas "Tidak ada tangan terdeteksi".
+    Karena itu deteksi diulang dengan confidence lebih longgar dan versi yang
+    kontrasnya diratakan — mengikuti pipeline ingest bisindo-training. Percobaan
+    tambahan hanya berjalan ketika percobaan sebelumnya gagal, jadi gambar yang
+    mudah tetap secepat sebelumnya.
+    """
+    cv2, *_rest = _imports()
+    frame = cv2.imread(str(path))
+    if frame is None:
+        raise ValueError("Gambar tidak dapat dibaca.")
+    return _detect_frame_hands(frame, num_hands)
 
 
 def video_sampled_frame_hands(
@@ -175,30 +189,43 @@ def video_sampled_frame_hands(
                 result = detector.detect(
                     mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 )
-                sampled.append(_to_hands(result))
+                hands = _to_hands(result)
+                if not hands:
+                    # Frame sulit (blur/gelap): ulangi dgn tangga confidence+kontras.
+                    hands = _detect_frame_hands(frame, num_hands)
+                sampled.append(hands)
     finally:
         capture.release()
     return sampled
 
 
-def video_hands_timed(
-    path: Path, num_hands: int = 2, stride: int = 2
-) -> tuple[list[list[dict]], list[int]]:
-    """Landmark per frame video + timestamp milidetiknya (untuk segmentasi).
-
-    Frame tanpa deteksi di awal/akhir dibuang; yang di tengah dipertahankan
-    (list tangan kosong) sebagai penanda jeda antar gerakan.
-    """
+def _video_pass(
+    path: Path,
+    num_hands: int,
+    stride: int,
+    confidence: float | None = None,
+    equalize: bool = False,
+) -> tuple[list[list[dict]], list[int], list[bool]]:
+    """Satu lintasan deteksi RunningMode.VIDEO; confidence None = bawaan."""
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
     model_path = _require_hand_model()
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError("Video tidak dapat dibaca.")
     fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    extra = (
+        {
+            "min_hand_detection_confidence": confidence,
+            "min_hand_presence_confidence": confidence,
+        }
+        if confidence is not None
+        else {}
+    )
     options = Options(
         base_options=BaseOptions(model_asset_path=str(model_path)),
         running_mode=RunningMode.VIDEO,
         num_hands=num_hands,
+        **extra,
     )
     frames: list[list[dict]] = []
     timestamps: list[int] = []
@@ -211,6 +238,8 @@ def video_hands_timed(
                 if not ok:
                     break
                 if frame_index % stride == 0:
+                    if equalize:
+                        frame = _equalize(frame)
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     timestamp_ms = int(frame_index * 1000.0 / fps)
                     result = detector.detect_for_video(
@@ -224,7 +253,37 @@ def video_hands_timed(
                 frame_index += 1
     finally:
         capture.release()
+    return frames, timestamps, detected
 
+
+def video_hands_timed(
+    path: Path, num_hands: int = 2, stride: int = 2
+) -> tuple[list[list[dict]], list[int]]:
+    """Landmark per frame video + timestamp milidetiknya (untuk segmentasi).
+
+    Frame tanpa deteksi di awal/akhir dibuang; yang di tengah dipertahankan
+    (list tangan kosong) sebagai penanda jeda antar gerakan.
+
+    Video sulit (motion blur, cahaya kurang) kerap gagal pada confidence bawaan
+    sehingga kata tak terdeteksi sama sekali. Bila frame bertangan < ambang,
+    deteksi diulang bertingkat (confidence longgar, lalu + perataan kontras)
+    dan lintasan dengan frame bertangan terbanyak dipakai — video mudah tetap
+    satu lintasan cepat seperti sebelumnya.
+    """
+    best = _video_pass(path, num_hands, stride)
+    ratio = (sum(best[2]) / len(best[2])) if best[2] else 0.0
+    if ratio < _VIDEO_RETRY_RATIO:
+        for confidence, equalize in ((0.3, False), (0.15, True)):
+            attempt = _video_pass(path, num_hands, stride, confidence, equalize)
+            attempt_ratio = (
+                (sum(attempt[2]) / len(attempt[2])) if attempt[2] else 0.0
+            )
+            if attempt_ratio > ratio:
+                best, ratio = attempt, attempt_ratio
+            if ratio >= _VIDEO_RETRY_RATIO:
+                break
+
+    frames, timestamps, detected = best
     if not any(detected):
         return [], []
     first = detected.index(True)

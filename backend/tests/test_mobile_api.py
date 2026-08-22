@@ -840,14 +840,16 @@ def test_sign_to_text_legacy_stages_unchanged(client: TestClient, monkeypatch) -
     )
     _patch_sign_models(monkeypatch, sequence, frame)
 
-    # stage=abjad menolak video (perilaku lama dipertahankan).
+    # stage=abjad kini MENERIMA video: seluruh frame dianalisis server.
+    # (Tanpa run stabil pada mock per-frame default → jatuh ke frame tengah.)
     res = client.post(
         "/api/v1/translate/sign-to-text",
         data={"stage": "abjad"},
         files={"file": ("isyarat.mp4", b"fake", "video/mp4")},
     )
-    assert res.status_code == 400
-    assert res.json()["error"]["code"] == "STAGE_MEDIA_MISMATCH"
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert (data["text"], data["kind"], data["stage"]) == ("B", "huruf", "abjad")
 
     # stage=kata menolak gambar.
     res = client.post(
@@ -921,6 +923,36 @@ def test_sign_to_text_auto_multi_letters_joined(client: TestClient, monkeypatch)
     assert all(s["endMs"] >= s["startMs"] for s in segments)
     # Kandidat pertama = bacaan gabungan; alternatif model tunggal menyusul.
     assert data["candidates"][0]["label"] == "ABC"
+
+
+def test_sign_to_text_static_video_all_frames(client: TestClient, monkeypatch) -> None:
+    """Stage angka pada video: SEMUA frame dianalisis → deret angka tersegmentasi."""
+    frames = [[_fake_hand()] for _ in range(26)]
+    per_frame = (
+        [("1", 0.95)] * 8
+        + [(None, 0.0)] * 2  # transisi antar pose
+        + [("5", 0.9)] * 8
+        + [("3", 0.88)] * 8
+    )
+    frame = _recognition(
+        "1", "angka", 0.95, "angka",
+        [{"label": "1", "confidence": 0.95, "kind": "angka"}],
+    )
+    _patch_sign_models(monkeypatch, None, frame, per_frame_labels=per_frame, frames=frames)
+
+    res = client.post(
+        "/api/v1/translate/sign-to-text",
+        data={"stage": "angka"},
+        files={"file": ("isyarat.mp4", b"fake-video", "video/mp4")},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["text"] == "1 5 3"
+    assert data["kind"] == "angka"
+    assert data["stage"] == "angka"
+    segments = data["segments"]
+    assert [s["label"] for s in segments] == ["1", "5", "3"]
+    assert all(s["kind"] == "angka" for s in segments)
 
 
 def test_sign_to_text_auto_multi_words_gap_split(client: TestClient, monkeypatch) -> None:

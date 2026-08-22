@@ -12,6 +12,10 @@ Bundle model (disimpan via joblib) berupa dict:
         "stage": str,
     }
 
+Khusus stage "kata": bila tersedia "{mode}_kata_gru.pt" (BiGRU PyTorch, akurasi
+lebih tinggi dari MLP) DAN torch terpasang, model GRU dipakai; selain itu
+fallback ke MLP joblib. Stage huruf (abjad) & angka tetap memakai MLP.
+
 Selama belum ada model terlatih (Fase 0/1), predictor mengembalikan stub
 (model_loaded=False) sehingga pipeline end-to-end tetap dapat diuji.
 """
@@ -25,12 +29,16 @@ import joblib
 import numpy as np
 
 from app.config import settings
+from app.ml.gru_kata import gru_predict_proba, load_gru_bundle
 from app.ml.hand_quality import clean_hands
+from app.ml.live_recorder import record_kata_payload
 from app.ml.normalize import (
     frame_to_features,
     max_hands_for_mode,
     sequence_feature_vector,
+    sequence_feature_vector_v2,
 )
+from app.ml.specialist import refine_proba, reload_specialists
 from app.schemas.landmarks import (
     Candidate,
     FramePayload,
@@ -41,9 +49,37 @@ from app.schemas.landmarks import (
 _lock = threading.Lock()
 _cache: dict[str, Optional[dict]] = {}
 
+# Bobot ensemble kata: GRU dominan (val acc 97,5-97,9% vs MLP 95,4%).
+_ENSEMBLE_W_GRU = 0.7
+_ENSEMBLE_W_MLP = 0.3
+
 
 def _model_path(mode: str, stage: str) -> Path:
     return settings.models_dir / f"{mode}_{stage}.joblib"
+
+
+def _gru_model_path(mode: str) -> Path:
+    return settings.models_dir / f"{mode}_kata_gru.pt"
+
+
+def _kata_pair(mode: str) -> tuple[Optional[dict], Optional[dict]]:
+    """Pasangan (gru, mlp) utk stage kata: prioritas berkas v2, fallback v1.
+
+    Berkas v2 ({mode}_kata_gru_v2.pt + {mode}_kata_v2.joblib) memakai fitur
+    138-dim (posisi global + velocity). Pasangan TIDAK dicampur antar versi:
+    v2 dipakai hanya bila KEDUA berkas v2 ada (atau salah satu tanpa padanan
+    v1); selain itu jatuh ke pasangan v1 (perilaku sekarang).
+    """
+    gru_v2 = load_gru_bundle(settings.models_dir / f"{mode}_kata_gru_v2.pt")
+    mlp_v2_path = settings.models_dir / f"{mode}_kata_v2.joblib"
+    mlp_v2 = joblib.load(mlp_v2_path) if mlp_v2_path.exists() else None
+    if gru_v2 is not None or mlp_v2 is not None:
+        return gru_v2, mlp_v2
+
+    gru = load_gru_bundle(_gru_model_path(mode))
+    path = _model_path(mode, "kata")
+    mlp = joblib.load(path) if path.exists() else None
+    return gru, mlp
 
 
 def _load_bundle(mode: str, stage: str) -> Optional[dict]:
@@ -53,8 +89,23 @@ def _load_bundle(mode: str, stage: str) -> Optional[dict]:
     with _lock:
         if key in _cache:
             return _cache[key]
-        path = _model_path(mode, stage)
-        bundle = joblib.load(path) if path.exists() else None
+        bundle = None
+        if stage == "kata":
+            # GRU (.pt) + MLP (.joblib) digabung (weighted) bila keduanya ada;
+            # satu saja -> model itu sendiri; GRU None bila torch tak terpasang.
+            gru, mlp = _kata_pair(mode)
+            if gru is not None and mlp is not None:
+                bundle = {
+                    "type": "ensemble",
+                    "gru": gru,
+                    "mlp": mlp,
+                    "max_hands": gru.get("max_hands", 2),
+                }
+            else:
+                bundle = gru or mlp
+        if bundle is None:
+            path = _model_path(mode, stage)
+            bundle = joblib.load(path) if path.exists() else None
         _cache[key] = bundle
         return bundle
 
@@ -63,6 +114,7 @@ def reload_models() -> None:
     """Kosongkan cache agar model terbaru dimuat ulang (dipakai setelah training)."""
     with _lock:
         _cache.clear()
+    reload_specialists()
 
 
 def predict_frame(payload: FramePayload, top_k: int = 3) -> RecognitionResult:
@@ -127,7 +179,8 @@ def predict_frame_labels(
     None bila model belum tersedia.
     """
     bundle = _load_bundle(mode, stage)
-    if bundle is None:
+    if bundle is None or "clf" not in bundle:
+        # GRU/ensemble adalah model sekuens: tidak mendukung prediksi per-frame.
         return None
     max_hands = bundle.get("max_hands", max_hands_for_mode(mode))
     clf, labels = bundle["clf"], bundle["labels"]
@@ -164,6 +217,16 @@ def _predict_with_bundle(
     clf = bundle["clf"]
     labels = bundle["labels"]
     proba = clf.predict_proba(features)[0]
+    return _result_from_proba(proba, labels, mode, stage, top_k)
+
+
+def _result_from_proba(
+    proba: np.ndarray,
+    labels: list,
+    mode: str,
+    stage: str,
+    top_k: int,
+) -> RecognitionResult:
     order = np.argsort(proba)[::-1][:top_k]
     candidates = [
         Candidate(
@@ -175,7 +238,12 @@ def _predict_with_bundle(
     ]
 
     best = candidates[0]
-    passed = best.confidence >= settings.min_confidence
+    # Stage kata memakai ambang lebih rendah (63 kelas + spesialis/TTA
+    # meratakan distribusi -> PD benar bisa jatuh di bawah 0.6; lihat E4).
+    threshold = (
+        settings.min_confidence_kata if stage == "kata" else settings.min_confidence
+    )
+    passed = best.confidence >= threshold
     return RecognitionResult(
         text=best.label if passed else "",
         kind=best.kind if passed else None,
@@ -213,11 +281,108 @@ def predict_sequence(payload: SequencePayload, top_k: int = 3) -> RecognitionRes
         )
 
     max_hands = bundle.get("max_hands", max_hands_for_mode(payload.mode))
-    seq_len = bundle.get("seq_len", 16)
     cleaned_frames = [clean_hands(list(frame)) for frame in payload.frames]
-    features = sequence_feature_vector(
-        cleaned_frames, max_hands=max_hands, seq_len=seq_len
-    ).reshape(1, -1)
+
+    if bundle.get("type") in ("ensemble", "gru"):
+        # Swap-TTA: model kata tidak pernah dilatih invarian slot tangan —
+        # slot tertukar meruntuhkan akurasi 0,995 -> 0,116 padahal PD tetap
+        # tinggi (bukti: training-augmented/scripts_diag/uji_swap_tta.py).
+        # Proba dihitung dua kali (frame apa adanya + label handedness
+        # ditukar) lalu dipakai varian dgn PD top-1 tertinggi. Dilakukan
+        # SEBELUM refine_proba supaya spesialis menerima orientasi benar.
+        proba, labels = _sequence_proba(bundle, cleaned_frames, max_hands)
+        swapped = _swap_hand_slots(cleaned_frames)
+        swap_proba, _ = _sequence_proba(bundle, swapped, max_hands)
+        if float(swap_proba.max()) > float(proba.max()):
+            proba, cleaned_frames = swap_proba, swapped
+        proba = refine_proba(proba, labels, cleaned_frames, max_hands)
+        result = _result_from_proba(proba, labels, payload.mode, payload.stage, top_k)
+        record_kata_payload(payload, result)
+        return result
+
+    features = _mlp_sequence_features(bundle, cleaned_frames, max_hands).reshape(1, -1)
     return _predict_with_bundle(
         bundle, features, payload.mode, payload.stage, top_k
     )
+
+
+def _mlp_sequence_features(bundle: dict, cleaned_frames: list, max_hands: int):
+    """Vektor fitur datar utk MLP kata, mengikuti feature_version bundle."""
+    seq_len = bundle.get("seq_len", 16)
+    if bundle.get("feature_version", 1) >= 2:
+        return sequence_feature_vector_v2(cleaned_frames, seq_len=seq_len)
+    return sequence_feature_vector(
+        cleaned_frames,
+        max_hands=bundle.get("max_hands", max_hands),
+        seq_len=seq_len,
+    )
+
+
+def combine_probas(
+    gru_proba: np.ndarray,
+    gru_labels: list,
+    mlp_proba: np.ndarray,
+    mlp_labels: list,
+    w_gru: float = _ENSEMBLE_W_GRU,
+    w_mlp: float = _ENSEMBLE_W_MLP,
+) -> tuple[np.ndarray, list[str]]:
+    """Gabungkan dua distribusi per NAMA label (union).
+
+    Label yang hanya ada di satu model memakai kontribusi model itu saja —
+    set kelas GRU (63) dan MLP kata (64, masih memuat digit) tidak identik.
+    (Fungsi murni — diuji unit test.)
+    """
+    scores: dict[str, float] = {}
+    for label, p in zip(gru_labels, gru_proba):
+        scores[str(label)] = scores.get(str(label), 0.0) + w_gru * float(p)
+    for label, p in zip(mlp_labels, mlp_proba):
+        scores[str(label)] = scores.get(str(label), 0.0) + w_mlp * float(p)
+    labels = list(scores.keys())
+    return np.array([scores[label] for label in labels], dtype=np.float64), labels
+
+
+def _ensemble_sequence_proba(
+    bundle: dict, cleaned_frames: list, max_hands: int
+) -> tuple[np.ndarray, list[str]]:
+    """Probabilitas gabungan GRU+MLP untuk satu urutan frame."""
+    gru = bundle["gru"]
+    mlp = bundle["mlp"]
+    gru_proba = gru_predict_proba(gru, cleaned_frames, max_hands=max_hands)
+    mlp_features = _mlp_sequence_features(mlp, cleaned_frames, max_hands).reshape(1, -1)
+    mlp_proba = mlp["clf"].predict_proba(mlp_features)[0]
+    return combine_probas(gru_proba, gru["labels"], mlp_proba, mlp["labels"])
+
+
+_HANDEDNESS_SWAP = {"Left": "Right", "Right": "Left"}
+
+
+def _swap_hand_slots(frames: list) -> list:
+    """Salinan frame dgn label handedness ditukar Left<->Right.
+
+    Landmark TIDAK diubah — hanya penempatan slot fitur yang berpindah,
+    meniru pengguna yang tangan dominannya berbeda dari peraga dataset
+    (atau handedness MediaPipe yang terbalik).
+    """
+    return [
+        [
+            hand.model_copy(
+                update={
+                    "handedness": _HANDEDNESS_SWAP.get(
+                        hand.handedness, hand.handedness
+                    )
+                }
+            )
+            for hand in hands
+        ]
+        for hands in frames
+    ]
+
+
+def _sequence_proba(
+    bundle: dict, frames: list, max_hands: int
+) -> tuple[np.ndarray, list]:
+    """Distribusi probabilitas urutan utk bundle kata (ensemble atau GRU)."""
+    if bundle.get("type") == "ensemble":
+        return _ensemble_sequence_proba(bundle, frames, max_hands)
+    # Jalur GRU murni: sekuens 2D (seq_len, F) tanpa flatten.
+    return gru_predict_proba(bundle, frames, max_hands=max_hands), bundle["labels"]

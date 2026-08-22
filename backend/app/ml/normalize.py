@@ -123,3 +123,86 @@ def sequence_feature_vector(
     if seq.shape[0] == 0:
         return np.zeros(seq_len * FEATURES_PER_HAND * max_hands, dtype=np.float32)
     return resample_sequence(seq, seq_len).reshape(-1).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# FITUR VERSI 2 (kata) — menambah informasi yang DIBUANG fitur v1.
+#
+# Fitur v1 menggeser tiap tangan relatif ke wrist-nya sendiri, sehingga POSISI
+# tangan terhadap tubuh/wajah dan LINTASAN gerak hilang. Padahal justru itu
+# pembeda kata bergerak-mirip (dia/kalian/kita/mereka = menunjuk arah beda;
+# dengar/tuli/ingat = area telinga vs kepala). Fitur v2 per frame (138 dim):
+#   [0:126)   fitur v1 (bentuk tangan, tidak berubah)
+#   [126:132) posisi wrist global 2 tangan (x,y,z), di-anchor ke rata-rata
+#             wrist FRAME PERTAMA yang bertangan (invarian letak kamera,
+#             lintasan tetap terekam; slot kosong = 0)
+#   [132:138) velocity wrist = delta posisi antar frame (frame pertama = 0)
+# Fungsi v1 TIDAK diubah — model lama tetap berjalan persis seperti sebelumnya.
+# ---------------------------------------------------------------------------
+
+WRIST_COORDS_PER_FRAME = 6  # 2 tangan x (x, y, z)
+FEATURE_DIM_V2 = FEATURES_PER_HAND * 2 + WRIST_COORDS_PER_FRAME * 2  # 138
+
+
+def _frame_wrists(hands: Iterable) -> np.ndarray:
+    """Posisi wrist mentah per slot [Left, Right] -> (6,); slot kosong NaN."""
+    out = np.full(WRIST_COORDS_PER_FRAME, np.nan, dtype=np.float32)
+    for hand in hands:
+        handedness = hand["handedness"] if isinstance(hand, dict) else hand.handedness
+        landmarks = hand["landmarks"] if isinstance(hand, dict) else hand.landmarks
+        if handedness not in HAND_ORDER:
+            continue
+        slot = HAND_ORDER.index(handedness)
+        wrist = list(landmarks)[WRIST]
+        if isinstance(wrist, dict):
+            out[slot * 3 : slot * 3 + 3] = (wrist["x"], wrist["y"], wrist.get("z", 0.0))
+        else:
+            out[slot * 3 : slot * 3 + 3] = (wrist.x, wrist.y, getattr(wrist, "z", 0.0))
+    return out
+
+
+def sequence_to_features_v2(frames: Iterable[Iterable]) -> np.ndarray:
+    """Urutan frame -> matriks fitur v2 (T, 138) untuk model kata v2.
+
+    Selalu 2 tangan (BISINDO). Anchor posisi = rata-rata wrist yang terdeteksi
+    pada frame pertama yang bertangan; frame/slot tanpa tangan bernilai 0 pada
+    kanal posisi & velocity (konsisten dengan slot-nol fitur v1).
+    """
+    frames = [list(frame) for frame in frames]
+    if not frames:
+        return np.zeros((0, FEATURE_DIM_V2), dtype=np.float32)
+
+    base = sequence_to_features(frames, max_hands=2)  # (T, 126)
+    wrists = np.stack([_frame_wrists(frame) for frame in frames])  # (T, 6) + NaN
+
+    anchor = np.zeros(3, dtype=np.float32)
+    for row in wrists:
+        pts = row.reshape(2, 3)
+        valid = ~np.isnan(pts[:, 0])
+        if valid.any():
+            anchor = pts[valid].mean(axis=0)
+            break
+
+    positions = wrists.reshape(-1, 2, 3) - anchor  # broadcast anchor
+    positions = np.nan_to_num(positions, nan=0.0).reshape(-1, 6).astype(np.float32)
+
+    velocity = np.zeros_like(positions)
+    if positions.shape[0] > 1:
+        velocity[1:] = positions[1:] - positions[:-1]
+    # Slot yang baru muncul/hilang menghasilkan lompatan besar dari/ke 0 —
+    # biarkan: model belajar pola itu sebagai sinyal kemunculan tangan.
+
+    return np.concatenate([base, positions, velocity], axis=1)
+
+
+def sequence_feature_matrix_v2(frames: Iterable[Iterable], seq_len: int) -> np.ndarray:
+    """Urutan frame -> (seq_len, 138) siap masuk model temporal v2."""
+    seq = sequence_to_features_v2(frames)
+    if seq.shape[0] == 0:
+        return np.zeros((seq_len, FEATURE_DIM_V2), dtype=np.float32)
+    return resample_sequence(seq, seq_len)
+
+
+def sequence_feature_vector_v2(frames: Iterable[Iterable], seq_len: int) -> np.ndarray:
+    """Urutan frame -> vektor datar (seq_len * 138) untuk classifier MLP v2."""
+    return sequence_feature_matrix_v2(frames, seq_len).reshape(-1).astype(np.float32)

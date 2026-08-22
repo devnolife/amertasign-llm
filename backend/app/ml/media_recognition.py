@@ -87,13 +87,17 @@ _LETTER_COVERAGE_MIN = 0.55  # run huruf harus menutupi mayoritas frame bertanga
 _WORD_OVERRIDE_CONF = 0.9  # model kata sangat yakin → 2 hold huruf dianggap bagian kata
 
 
-def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment], float]:
-    """Deteksi rangkaian huruf: run label stabil dari klasifikasi per frame.
+def _static_segments(
+    frames: list, timestamps: list[int], stage: str
+) -> tuple[list[Segment], float]:
+    """Deteksi rangkaian pose statis: run label stabil dari klasifikasi per frame.
 
+    Berlaku untuk stage "abjad" (ejaan huruf) dan "angka" (deret angka).
     Mengembalikan (segments, coverage); coverage = rasio frame bertangan yang
-    tercakup run huruf valid — pembeda ejaan asli dari hold sesaat dalam kata.
+    tercakup run valid — pembeda rangkaian asli dari hold sesaat dalam kata.
     """
-    per_frame = predict_frame_labels("BISINDO", "abjad", frames)
+    kind = "huruf" if stage == "abjad" else "angka"
+    per_frame = predict_frame_labels("BISINDO", stage, frames)
     if not per_frame:
         return [], 0.0
 
@@ -132,7 +136,7 @@ def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment]
     return [
         Segment(
             label=run["label"],
-            kind="huruf",
+            kind=kind,
             confidence=round(sum(run["confs"]) / len(run["confs"]), 4),
             startMs=timestamps[run["start"]],
             endMs=timestamps[run["end"]],
@@ -142,6 +146,11 @@ def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment]
         sum(run["end"] - run["start"] + 1 for run in merged)
         / max(1, sum(1 for hands in frames if hands))
     )
+
+
+def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment], float]:
+    """Deteksi rangkaian huruf (dipakai jalur stage auto)."""
+    return _static_segments(frames, timestamps, "abjad")
 
 
 def _word_segments(frames: list, timestamps: list[int]) -> list[Segment]:
@@ -219,6 +228,57 @@ def _multi_segment_result(
         note=None,
         segments=segments,
     )
+
+
+def _static_video_result(temp_path: Path, stage: str) -> RecognitionResult:
+    """Stage huruf/angka pada VIDEO: analisis SEMUA frame, bukan cuplikan.
+
+    Rangkaian pose stabil dirangkai jadi teks (mis. ejaan "BUKU" atau "1 5 3");
+    satu pose stabil → hasil tunggal. Tanpa run stabil (rekaman sangat singkat
+    atau tangan terus bergerak), jatuh ke penilaian frame diam di sekitar
+    tengah agar tetap ada jawaban.
+    """
+    frames, timestamps = video_hands_timed(temp_path)
+    segments: list[Segment] = []
+    if frames:
+        segments, _ = _static_segments(frames, timestamps, stage)
+
+    if len(segments) >= 2:
+        result = _multi_segment_result(segments, [])
+        return result.model_copy(update={"stage": stage})
+    if len(segments) == 1:
+        segment = segments[0]
+        return RecognitionResult(
+            text=segment.label,
+            kind=segment.kind,
+            confidence=segment.confidence,
+            candidates=[
+                Candidate(
+                    label=segment.label,
+                    confidence=segment.confidence,
+                    kind=segment.kind,
+                )
+            ],
+            mode="BISINDO",
+            stage=stage,
+            model_loaded=True,
+            segments=segments,
+        )
+
+    best: RecognitionResult | None = None
+    fallback: RecognitionResult | None = None
+    for hands in video_sampled_frame_hands(temp_path):
+        if not hands:
+            continue
+        result = _static_frame_result(hands, stage)
+        fallback = fallback or result
+        if not result.model_loaded:
+            continue
+        if best is None or result.confidence > best.confidence:
+            best = result
+    # Tanpa tangan sama sekali: biarkan predictor menyusun stub/nota yang tepat.
+    chosen = best or fallback or _static_frame_result([], stage)
+    return chosen.model_copy(update={"stage": stage})
 
 
 def _auto_video_result(temp_path: Path) -> RecognitionResult:
@@ -328,6 +388,9 @@ def recognize_media_file(path: Path, stage: str, suffix: str) -> RecognitionResu
         return _predict_image_frame(path, stage)
     if stage == "auto":
         return _auto_video_result(path)
+    if stage in {"abjad", "angka"}:
+        # Video utuh utk pose statis: semua frame dinilai, bukan cuplikan.
+        return _static_video_result(path, stage)
     frames = video_hands(path)
     return predict_sequence(
         SequencePayload(mode="BISINDO", stage="kata", frames=frames)

@@ -13,14 +13,23 @@ router = APIRouter(tags=["health"])
 _STARTED_AT = datetime.now(timezone.utc).isoformat()
 
 
+def _model_files() -> list:
+    """Berkas model terpasang: MLP (.joblib) + GRU kata (.pt)."""
+    files = list(settings.models_dir.glob("*.joblib"))
+    files += list(settings.models_dir.glob("*.pt"))
+    return sorted(files, key=lambda p: p.name)
+
+
 @router.get("/health")
 def health(models: bool = False) -> dict:
-    names = sorted(p.name for p in settings.models_dir.glob("*.joblib"))
+    names = [p.name for p in _model_files()]
     body = {
         "status": "ok",
         "app": settings.app_name,
         "models_available": names,
         "min_confidence": settings.min_confidence,
+        "min_confidence_kata": settings.min_confidence_kata,
+        "record_kata_payloads": settings.record_kata_payloads,
     }
     if models:
         # Fingerprint di bawah path /health agar tetap lolos routing tunnel
@@ -31,7 +40,7 @@ def health(models: bool = False) -> dict:
 
 def _models_fingerprint() -> dict:
     models = {}
-    for p in sorted(settings.models_dir.glob("*.joblib")):
+    for p in _model_files():
         models[p.name] = {
             "sha256": hashlib.sha256(p.read_bytes()).hexdigest()[:16],
             "size": p.stat().st_size,
