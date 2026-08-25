@@ -53,6 +53,95 @@ _DETECT_CONFIDENCES = (0.5, 0.3, 0.15)
 # dengan confidence longgar (lalu + perataan kontras); hasil terbaik dipakai.
 _VIDEO_RETRY_RATIO = 0.25
 
+# Jeda tanpa-deteksi DI TENGAH rentang bertangan yang lebih pendek dari ini
+# kemungkinan besar dropout deteksi (motion blur kamera HP), bukan jeda
+# sengaja pengguna — frame-frame itu dicoba ulang dengan tangga
+# confidence+kontras supaya satu gestur tidak terbelah dua oleh aturan jeda
+# 300 ms segmenter kata.
+_GAP_REPAIR_MAX_MS = 900
+# Batas total frame yang dicoba ulang per video (jaga biaya komputasi).
+_GAP_REPAIR_MAX_FRAMES = 40
+
+
+def _set_auto_orientation(capture) -> None:
+    """Terapkan metadata rotasi video HP (portrait) bila OpenCV mendukungnya.
+
+    Video ponsel disimpan landscape + tag rotasi; tanpa ini sebagian build
+    OpenCV membaca frame miring 90 derajat sehingga tangan nyaris tak pernah
+    terdeteksi dan landmark yang lolos pun salah orientasi.
+    """
+    import cv2
+
+    prop = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+    if prop is not None:
+        capture.set(prop, 1)
+
+
+def _interior_gap_runs(
+    detected: list[bool], timestamps: list[int], max_ms: int = _GAP_REPAIR_MAX_MS
+) -> list[list[int]]:
+    """Run indeks frame tanpa deteksi yang DIAPIT deteksi dan berdurasi singkat.
+
+    Durasi diukur dari deteksi terakhir sebelum run sampai deteksi pertama
+    sesudahnya. Jeda panjang (pengguna memang berhenti antar kata) dan jeda di
+    awal/akhir video TIDAK ikut — hanya kandidat dropout deteksi yang
+    dikembalikan.
+    """
+    runs: list[list[int]] = []
+    if not any(detected):
+        return runs
+    first = detected.index(True)
+    last = len(detected) - 1 - detected[::-1].index(True)
+    index = first + 1
+    while index < last:
+        if detected[index]:
+            index += 1
+            continue
+        end = index
+        while end <= last and not detected[end]:
+            end += 1
+        if timestamps[end] - timestamps[index - 1] <= max_ms:
+            runs.append(list(range(index, end)))
+        index = end
+    return runs
+
+
+def _repair_interior_gaps(
+    path: Path,
+    frames: list[list[dict]],
+    timestamps: list[int],
+    detected: list[bool],
+    stride: int,
+    num_hands: int,
+) -> None:
+    """Deteksi ulang frame dropout di tengah gestur (in-place pada frames/detected).
+
+    Elemen ke-i berasal dari frame sumber i*stride (lihat _video_pass), jadi
+    frame yang gagal bisa dibaca ulang lalu dilewatkan tangga retry
+    _detect_frame_hands. Gagal lagi -> dibiarkan kosong (jeda asli tetap jeda).
+    """
+    indices = [i for run in _interior_gap_runs(detected, timestamps) for i in run]
+    if not indices:
+        return
+    indices = indices[:_GAP_REPAIR_MAX_FRAMES]
+    cv2, *_rest = _imports()
+    capture = cv2.VideoCapture(str(path))
+    if not capture.isOpened():
+        return
+    try:
+        _set_auto_orientation(capture)
+        for i in indices:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, i * stride)
+            ok, frame = capture.read()
+            if not ok:
+                continue
+            hands = _detect_frame_hands(frame, num_hands)
+            if hands:
+                frames[i] = hands
+                detected[i] = True
+    finally:
+        capture.release()
+
 
 def _equalize(bgr):
     """Ratakan histogram kanal luminance agar tangan lebih kontras."""
@@ -166,6 +255,7 @@ def video_sampled_frame_hands(
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError("Video tidak dapat dibaca.")
+    _set_auto_orientation(capture)
     sampled: list[list[dict]] = []
     try:
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -212,6 +302,7 @@ def _video_pass(
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError("Video tidak dapat dibaca.")
+    _set_auto_orientation(capture)
     fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
     extra = (
         {
@@ -286,6 +377,11 @@ def video_hands_timed(
     frames, timestamps, detected = best
     if not any(detected):
         return [], []
+    # Dropout deteksi singkat di TENGAH gestur diperbaiki di sini, di sumbernya:
+    # tanpa ini satu gestur bisa terbelah dua oleh aturan jeda 300 ms segmenter
+    # (dua belahan pendek -> keduanya salah/di bawah ambang). Jeda panjang milik
+    # pengguna tidak disentuh sehingga pemisahan multi-kata tetap bekerja.
+    _repair_interior_gaps(path, frames, timestamps, detected, stride, num_hands)
     first = detected.index(True)
     last = len(detected) - 1 - detected[::-1].index(True)
     return frames[first : last + 1], timestamps[first : last + 1]

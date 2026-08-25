@@ -14,7 +14,6 @@ from app.config import settings
 from app.media_rules import IMAGE_EXTENSIONS
 from app.ml.media_landmarks import (
     image_hands,
-    video_hands,
     video_hands_timed,
     video_sampled_frame_hands,
 )
@@ -78,13 +77,247 @@ def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[
     return ranked[:limit]
 
 
-# Parameter segmentasi multi-gerakan (frame ber-stride 2 ≈ 15 fps efektif).
+# Parameter segmentasi rangkaian huruf (frame ber-stride 2 ≈ 15 fps efektif).
 _MIN_LETTER_RUN = 6  # ≈0,4 dtk menahan satu huruf agar dihitung sebagai segmen
 _LETTER_MERGE_GAP = 3  # sela kecil (transisi) antar run label sama → digabung
-_WORD_GAP_FRAMES = 5  # ≈0,33 dtk tanpa tangan = pemisah antar kata
-_MIN_WORD_CHUNK = 6  # frame terdeteksi minimal agar potongan kata dianggap sah
 _LETTER_COVERAGE_MIN = 0.55  # run huruf harus menutupi mayoritas frame bertangan
 _WORD_OVERRIDE_CONF = 0.9  # model kata sangat yakin → 2 hold huruf dianggap bagian kata
+
+# Segmentasi gestur KATA meniru persis aturan web (amertasign-nextjs
+# lib/config.ts + SignRecognizer.tsx), supaya model menerima masukan yang sama
+# dari dua jalur: web mengirim HANYA frame bertangan, di-throttle ~20 fps,
+# segmen ditutup saat tangan hilang >=0,3 dtk atau durasi >=4 dtk, dan segmen
+# <8 frame dibuang. Jalur video unggahan HP dulu melempar SEMUA frame mentah
+# (termasuk jeda kosong, tanpa batas durasi) langsung ke model — skew inilah
+# salah satu sebab "web aman, mobile salah-salah".
+_SEQ_ADD_INTERVAL_MS = 50  # web SEQ_ADD_INTERVAL_MS (~20 fps)
+_SEQ_MAX_DURATION_MS = 4000  # web SEQ_MAX_DURATION_MS
+_SEQ_GAP_MS = 300  # web SEQ_GAP_MS
+_SEQ_MIN_FRAMES = 8  # web SEQ_MIN_FRAMES
+
+# Jalur video unggahan punya kemewahan yang tidak dimiliki web (offline, semua
+# frame tersedia): segmen bertetangga yang jedanya <= ambang ini bisa dinilai
+# ULANG sebagai satu gestur utuh. Dropout deteksi 0,3-1 dtk (motion blur HP)
+# membelah satu gestur jadi dua belahan yang masing-masing salah/di bawah
+# ambang — penggabungan ini memberi gestur utuh kesempatan kedua TANPA
+# mengubah model maupun perilaku ketika segmen asli sudah meyakinkan.
+_RESCUE_MERGE_GAP_MS = 1000
+
+
+def _gesture_segments(
+    frames: list, timestamps: list[int]
+) -> list[tuple[int, int, list]]:
+    """Potong urutan frame video jadi segmen gestur persis aturan web.
+
+    Mengembalikan (index_awal, index_akhir, frames_segmen); frames_segmen hanya
+    berisi frame bertangan yang lolos throttle 50 ms. Jeda tangan-hilang diukur
+    dari timestamp frame bertangan terakhir yang TERLIHAT (bukan yang lolos
+    throttle) — sama seperti web yang mengukur jeda pada deteksi, bukan pada
+    penambahan frame.
+    """
+    segments: list[tuple[int, int, list]] = []
+    seg_frames: list = []
+    seg_start_ms: int | None = None
+    seg_first_idx: int | None = None
+    seg_last_idx: int | None = None
+    last_added_ms: int | None = None
+    last_hand_ms: int | None = None
+
+    def _close() -> None:
+        nonlocal seg_frames, seg_start_ms, seg_first_idx, seg_last_idx, last_added_ms
+        if len(seg_frames) >= _SEQ_MIN_FRAMES:
+            segments.append((seg_first_idx, seg_last_idx, seg_frames))
+        seg_frames = []
+        seg_start_ms = None
+        seg_first_idx = None
+        seg_last_idx = None
+        last_added_ms = None
+
+    for index, (hands, ts) in enumerate(zip(frames, timestamps)):
+        if not hands:
+            continue
+        if (
+            seg_frames
+            and last_hand_ms is not None
+            and ts - last_hand_ms >= _SEQ_GAP_MS
+        ):
+            _close()
+        if seg_start_ms is not None and ts - seg_start_ms >= _SEQ_MAX_DURATION_MS:
+            # Web: segmen penuh difinalisasi, frame berjalan jadi awal segmen baru.
+            _close()
+        last_hand_ms = ts
+        if seg_start_ms is None:
+            seg_start_ms = ts
+            seg_first_idx = index
+        if last_added_ms is None or ts - last_added_ms >= _SEQ_ADD_INTERVAL_MS:
+            seg_frames.append(hands)
+            seg_last_idx = index
+            last_added_ms = ts
+    _close()
+    return segments
+
+
+def _merge_candidate_groups(
+    segments: list[tuple[int, int, list]], timestamps: list[int]
+) -> list[list[int]]:
+    """Kelompok indeks segmen bertetangga (jeda antar <= 1 dtk, >=2 anggota)."""
+    if not segments:
+        return []
+    groups: list[list[int]] = [[0]]
+    for i in range(1, len(segments)):
+        gap = timestamps[segments[i][0]] - timestamps[segments[i - 1][1]]
+        if gap <= _RESCUE_MERGE_GAP_MS:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return [group for group in groups if len(group) >= 2]
+
+
+def _rescue_merged_results(
+    segments: list[tuple[int, int, list]], timestamps: list[int]
+) -> list[tuple[int, int, RecognitionResult]]:
+    """Nilai ulang gabungan segmen bertetangga sebagai satu gestur utuh.
+
+    Dipanggil hanya ketika hasil per-segmen tidak memuaskan (tidak ada yang
+    lolos ambang, atau baru satu yang lolos) — segmen yang sudah meyakinkan
+    tidak pernah diutak-atik, sehingga multi-kata asli tetap bekerja.
+    """
+    rescued: list[tuple[int, int, RecognitionResult]] = []
+    for group in _merge_candidate_groups(segments, timestamps):
+        frames = [frame for i in group for frame in segments[i][2]]
+        result = predict_sequence(
+            SequencePayload(mode="BISINDO", stage="kata", frames=frames)
+        )
+        rescued.append((segments[group[0]][0], segments[group[-1]][1], result))
+    return rescued
+
+
+def _collapse_repeats(
+    labelled: list[tuple[Segment, RecognitionResult]]
+) -> list[tuple[Segment, RecognitionResult]]:
+    """Gabungkan segmen bertetangga berlabel SAMA (jeda <= 1 dtk) jadi satu.
+
+    Gestur yang terbelah dropout deteksi bisa menghasilkan dua belahan yang
+    dua-duanya lolos ambang — tanpa ini pengguna melihat "Halo Halo" padahal
+    hanya memperagakan satu kata.
+    """
+    merged: list[tuple[Segment, RecognitionResult]] = [labelled[0]]
+    for segment, result in labelled[1:]:
+        prev_segment, prev_result = merged[-1]
+        if (
+            segment.label == prev_segment.label
+            and segment.startMs - prev_segment.endMs <= _RESCUE_MERGE_GAP_MS
+        ):
+            merged[-1] = (
+                prev_segment.model_copy(
+                    update={
+                        "endMs": segment.endMs,
+                        "confidence": max(
+                            prev_segment.confidence, segment.confidence
+                        ),
+                    }
+                ),
+                result
+                if result.confidence > prev_result.confidence
+                else prev_result,
+            )
+        else:
+            merged.append((segment, result))
+    return merged
+
+
+def _kata_video_result(temp_path: Path) -> RecognitionResult:
+    """Stage kata pada VIDEO unggahan: pembaca disamakan dengan jalur web.
+
+    Tiap segmen gestur dinilai lewat predict_sequence yang SAMA dengan
+    /recognize_sequence (ensemble + Swap-TTA + spesialis + ambang kata),
+    sehingga satu-satunya perbedaan mobile vs web tinggal transport
+    (HP mengirim video, web mengirim landmark). Bedanya dgn web: karena video
+    tersedia utuh, segmen yang gagal/terbelah mendapat kesempatan kedua lewat
+    penggabungan segmen bertetangga (_rescue_merged_results).
+    """
+    frames, timestamps = video_hands_timed(temp_path)
+    segments = _gesture_segments(frames, timestamps)
+    if not segments:
+        # Rekaman terlalu singkat utk aturan web (mis. <8 frame bertangan):
+        # pertahankan perilaku lama supaya tetap ada jawaban.
+        return predict_sequence(
+            SequencePayload(mode="BISINDO", stage="kata", frames=frames)
+        )
+
+    results = [
+        predict_sequence(
+            SequencePayload(mode="BISINDO", stage="kata", frames=seg_frames)
+        )
+        for _, _, seg_frames in segments
+    ]
+    labelled: list[tuple[Segment, RecognitionResult]] = []
+    for (start, end, _), result in zip(segments, results):
+        if result.model_loaded and result.text:
+            labelled.append(
+                (
+                    Segment(
+                        label=result.text,
+                        kind=result.kind,
+                        confidence=round(result.confidence, 4),
+                        startMs=timestamps[start],
+                        endMs=timestamps[end],
+                    ),
+                    result,
+                )
+            )
+
+    if not labelled:
+        # Tak satu pun segmen lolos ambang: coba gabungan segmen bertetangga
+        # (gestur mungkin terbelah dropout deteksi) sebelum menyerah.
+        rescued = _rescue_merged_results(segments, timestamps)
+        passing = [
+            (start, end, result)
+            for start, end, result in rescued
+            if result.model_loaded and result.text
+        ]
+        if passing:
+            start, end, result = max(passing, key=lambda item: item[2].confidence)
+            segment = Segment(
+                label=result.text,
+                kind=result.kind,
+                confidence=round(result.confidence, 4),
+                startMs=timestamps[start],
+                endMs=timestamps[end],
+            )
+            return result.model_copy(update={"segments": [segment]})
+        # Tetap gagal: kembalikan hasil ter-yakin apa adanya (text kosong +
+        # note "Isyarat belum dikenali"), persis perilaku web.
+        pool = results + [result for _, _, result in rescued]
+        return max(pool, key=lambda r: r.confidence)
+
+    labelled = _collapse_repeats(labelled)
+    if len(labelled) >= 2:
+        multi = _multi_segment_result(
+            [segment for segment, _ in labelled], [r for _, r in labelled]
+        )
+        return multi.model_copy(update={"stage": "kata"})
+
+    segment, result = labelled[0]
+    if len(segments) > 1:
+        # Satu-satunya label yang lolos bisa jadi cuma BELAHAN gestur (belahan
+        # lain di bawah ambang). Gabungan bertetangga dipakai hanya bila lebih
+        # meyakinkan daripada belahan yang menang.
+        for start, end, merged in _rescue_merged_results(segments, timestamps):
+            if (
+                merged.model_loaded
+                and merged.text
+                and merged.confidence > result.confidence
+            ):
+                segment = Segment(
+                    label=merged.text,
+                    kind=merged.kind,
+                    confidence=round(merged.confidence, 4),
+                    startMs=timestamps[start],
+                    endMs=timestamps[end],
+                )
+                result = merged
+    return result.model_copy(update={"segments": [segment]})
 
 
 def _static_segments(
@@ -154,41 +387,15 @@ def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment]
 
 
 def _word_segments(frames: list, timestamps: list[int]) -> list[Segment]:
-    """Deteksi rangkaian kata: potong urutan pada jeda tanpa tangan, kenali per potongan."""
-    chunks: list[tuple[int, int]] = []
-    start: int | None = None
-    empty_streak = 0
-    for index, hands in enumerate(frames):
-        if hands:
-            if start is None:
-                start = index
-            empty_streak = 0
-            continue
-        if start is None:
-            continue
-        empty_streak += 1
-        if empty_streak >= _WORD_GAP_FRAMES:
-            chunks.append((start, index - empty_streak))
-            start = None
-            empty_streak = 0
-    if start is not None:
-        end = len(frames) - 1
-        while end > start and not frames[end]:
-            end -= 1
-        chunks.append((start, end))
-
-    chunks = [
-        (s, e)
-        for s, e in chunks
-        if sum(1 for hands in frames[s : e + 1] if hands) >= _MIN_WORD_CHUNK
-    ]
+    """Deteksi rangkaian kata: segmen gestur aturan web, kenali per segmen."""
+    chunks = _gesture_segments(frames, timestamps)
     if len(chunks) < 2:
         return []
 
     segments: list[Segment] = []
-    for s, e in chunks:
+    for start, end, seg_frames in chunks:
         result = predict_sequence(
-            SequencePayload(mode="BISINDO", stage="kata", frames=frames[s : e + 1])
+            SequencePayload(mode="BISINDO", stage="kata", frames=seg_frames)
         )
         if result.model_loaded and result.text:
             segments.append(
@@ -196,8 +403,8 @@ def _word_segments(frames: list, timestamps: list[int]) -> list[Segment]:
                     label=result.text,
                     kind=result.kind,
                     confidence=round(result.confidence, 4),
-                    startMs=timestamps[s],
-                    endMs=timestamps[e],
+                    startMs=timestamps[start],
+                    endMs=timestamps[end],
                 )
             )
     return segments
@@ -291,11 +498,36 @@ def _auto_video_result(temp_path: Path) -> RecognitionResult:
     """
     frames, timestamps = video_hands_timed(temp_path)
 
+    # Kata dinilai per segmen gestur (aturan sama dgn web), bukan pada frame
+    # mentah seutuhnya; segmen ter-yakin mewakili jalur kata di arbitrase auto.
     sequence_result: RecognitionResult | None = None
     if frames:
-        sequence_result = predict_sequence(
-            SequencePayload(mode="BISINDO", stage="kata", frames=frames)
-        )
+        kata_segments = _gesture_segments(frames, timestamps)
+        if kata_segments:
+            sequence_result = max(
+                (
+                    predict_sequence(
+                        SequencePayload(
+                            mode="BISINDO", stage="kata", frames=seg_frames
+                        )
+                    )
+                    for _, _, seg_frames in kata_segments
+                ),
+                key=lambda r: r.confidence,
+            )
+            if sequence_result.confidence < settings.min_confidence_kata:
+                # Segmen ter-yakin pun di bawah ambang: mungkin gestur terbelah
+                # dropout deteksi — beri kesempatan kedua lewat gabungan segmen
+                # bertetangga (sama dgn jalur stage=kata).
+                for _, _, merged in _rescue_merged_results(
+                    kata_segments, timestamps
+                ):
+                    if merged.confidence > sequence_result.confidence:
+                        sequence_result = merged
+        else:
+            sequence_result = predict_sequence(
+                SequencePayload(mode="BISINDO", stage="kata", frames=frames)
+            )
 
     # Model kata (64 kelas) tidak lagi memuat kelas angka seperti model lama,
     # jadi angka pada video hanya terjangkau lewat klasifikasi frame statis di
@@ -391,7 +623,4 @@ def recognize_media_file(path: Path, stage: str, suffix: str) -> RecognitionResu
     if stage in {"abjad", "angka"}:
         # Video utuh utk pose statis: semua frame dinilai, bukan cuplikan.
         return _static_video_result(path, stage)
-    frames = video_hands(path)
-    return predict_sequence(
-        SequencePayload(mode="BISINDO", stage="kata", frames=frames)
-    )
+    return _kata_video_result(path)

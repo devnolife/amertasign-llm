@@ -722,7 +722,6 @@ def _patch_sign_models(
         frames = [[_fake_hand()] for _ in range(12)]
     timestamps = [i * 67 for i in range(len(frames))]
     monkeypatch.setattr(tr, "image_hands", lambda path: [_fake_hand()])
-    monkeypatch.setattr(tr, "video_hands", lambda path: frames)
     monkeypatch.setattr(tr, "video_hands_timed", lambda path: (frames, timestamps))
     monkeypatch.setattr(
         tr, "video_sampled_frame_hands", lambda path: [[_fake_hand()], [_fake_hand()]]
@@ -970,7 +969,8 @@ def test_sign_to_text_auto_multi_words_gap_split(client: TestClient, monkeypatch
     calls = {"n": 0}
 
     def fake_sequence(payload):
-        # Panggilan 1 = urutan penuh; 2 & 3 = potongan per kata.
+        # Pembaca baru memanggil model PER SEGMEN (jalur kata lalu
+        # _word_segments); tak ada lagi panggilan urutan-penuh.
         result = outputs[0] if calls["n"] == 0 else outputs[(calls["n"] - 1) % 2 + 1]
         calls["n"] += 1
         return result
@@ -987,9 +987,9 @@ def test_sign_to_text_auto_multi_words_gap_split(client: TestClient, monkeypatch
     )
     assert res.status_code == 200, res.text
     data = res.json()["data"]
-    assert data["text"] == "Minum Makan"  # sesuai urutan hasil potongan fake
+    assert data["text"] == "Makan Minum"  # urutan potongan 1 lalu 2
     assert data["kind"] == "kata"
-    assert [s["label"] for s in data["segments"]] == ["Minum", "Makan"]
+    assert [s["label"] for s in data["segments"]] == ["Makan", "Minum"]
 
 
 def test_sign_to_text_auto_single_gesture_unchanged(client: TestClient, monkeypatch) -> None:
