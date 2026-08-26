@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     # top-1 tertinggi yang dipakai. Biaya: satu predict_proba MLP tambahan.
     mirror_tta_statis: bool = True
 
+    # Penghalus majority-vote milik aplikasi web (SignRecognizer.tsx
+    # SMOOTH_WINDOW=5) yang dipindahkan ke jalur video. TERUKUR 26 Agu pada
+    # bench cermin (n=1/label, server uji): huruf asli 0.808/0.808 sama,
+    # huruf CERMIN 0.885 (tanpa) -> 0.808 (dengan) — jalur video sudah punya
+    # penstabil run + penindasan huruf hantu, smoothing dobel hanya menunda
+    # transisi antar huruf. Default MATI; saklar dipertahankan untuk eksperimen.
+    web_smoothing_statis: bool = False
+
     # Konfigurasi LLM (dipakai pada tahap kalimat / Fase 5) — pluggable
     llm_provider: str = "stub"  # stub | openai-compatible
     llm_base_url: str = ""

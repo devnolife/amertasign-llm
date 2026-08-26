@@ -31,6 +31,7 @@ def health(models: bool = False) -> dict:
         "min_confidence_kata": settings.min_confidence_kata,
         "record_kata_payloads": settings.record_kata_payloads,
         "mirror_tta_statis": settings.mirror_tta_statis,
+        "web_smoothing_statis": settings.web_smoothing_statis,
     }
     if models:
         # Fingerprint di bawah path /health agar tetap lolos routing tunnel

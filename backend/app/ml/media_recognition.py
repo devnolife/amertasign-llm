@@ -77,9 +77,24 @@ def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[
     return ranked[:limit]
 
 
-# Parameter segmentasi rangkaian huruf (frame ber-stride 2 ≈ 15 fps efektif).
-_MIN_LETTER_RUN = 6  # ≈0,4 dtk menahan satu huruf agar dihitung sebagai segmen
-_LETTER_MERGE_GAP = 3  # sela kecil (transisi) antar run label sama → digabung
+# Lapisan penghalus milik aplikasi WEB, dipindahkan apa adanya ke server
+# (amertasign-nextjs: lib/config.ts SEND_INTERVAL_MS + SignRecognizer.tsx
+# SMOOTH_WINDOW/handleStreamResult). Web tidak pernah membaca label per-frame
+# mentah: ia mengirim frame pada kisi waktu tetap ~15 fps lalu menampilkan
+# label MAYORITAS dari 5 hasil terakhir. Jalur video HP dulu memakai label
+# per-frame mentah pada laju video apa adanya — dua skew sekaligus:
+#   1. laju: stride 2 pada video 30 fps ≈ 66 ms (sama dgn web), tetapi pada
+#      rekaman HP 60 fps jadi 33 ms → ambang berbasis-FRAME menyusut separuh;
+#   2. kedip: satu frame transisi di tengah pose memecah run jadi dua potongan
+#      pendek yang dua-duanya gugur (huruf hilang) atau lolos sbg huruf hantu.
+_SEND_INTERVAL_MS = 66  # web SEND_INTERVAL_MS (~15 fps)
+_SMOOTH_WINDOW = 5  # web SMOOTH_WINDOW
+
+# Parameter segmentasi rangkaian huruf — berbasis WAKTU (bukan jumlah frame)
+# supaya hasilnya sama untuk video 30 fps maupun 60 fps. Nilainya menyamai
+# aturan frame lama pada kisi 66 ms: 6 sampel ≈ 330 ms, 3 sampel ≈ 200 ms.
+_MIN_LETTER_MS = 330  # ≈0,4 dtk menahan satu huruf agar dihitung sebagai segmen
+_LETTER_MERGE_GAP_MS = 200  # sela kecil (transisi) antar run label sama → digabung
 _LETTER_COVERAGE_MIN = 0.55  # run huruf harus menutupi mayoritas frame bertangan
 # Penindasan huruf hantu (26 Agu). Frame transisi saat tangan bergerak masuk /
 # keluar pose ikut diklasifikasi dan bisa lolos sebagai "huruf" kedua yang tak
@@ -329,19 +344,87 @@ def _kata_video_result(temp_path: Path) -> RecognitionResult:
     return result.model_copy(update={"segments": [segment]})
 
 
+def _resample_web_grid(
+    frames: list, timestamps: list[int]
+) -> tuple[list, list[int]]:
+    """Ambil ulang frame video pada kisi waktu 66 ms, persis laju kirim web.
+
+    Web men-throttle pengiriman ke backend dengan SEND_INTERVAL_MS tanpa peduli
+    laju rAF perangkat (30-120 fps). Jalur video harus melakukan hal yang sama,
+    kalau tidak rekaman 60 fps menghasilkan dua kali lebih banyak sampel dan
+    setiap ambang berbasis frame berubah artinya.
+
+    Frame TANPA tangan ikut dipertahankan: web juga mengirimnya, dan jeda itulah
+    yang memisahkan satu huruf dari huruf berikutnya. (Fungsi murni.)
+    """
+    if not frames or len(frames) != len(timestamps):
+        return frames, timestamps
+    terpilih: list[int] = []
+    terakhir: int | None = None
+    for index, waktu in enumerate(timestamps):
+        if terakhir is None or waktu - terakhir >= _SEND_INTERVAL_MS:
+            terpilih.append(index)
+            terakhir = waktu
+    return [frames[i] for i in terpilih], [timestamps[i] for i in terpilih]
+
+
+def _majority_smooth(
+    per_frame: list[tuple[str | None, float]],
+) -> list[tuple[str | None, float]]:
+    """Majority-vote jendela 5 — salinan SignRecognizer.tsx handleStreamResult.
+
+    Untuk tiap sampel, label yang "terbaca" adalah label terbanyak di antara 5
+    sampel terakhir, dengan confidence = rata-rata confidence label itu di dalam
+    jendela. Sampel tanpa label mengosongkan jendela (di web: hasil tanpa
+    model_loaded/text me-reset smoothBufRef).
+
+    Seri dimenangkan label yang lebih dulu masuk jendela — dict Python
+    mempertahankan urutan sisip persis seperti Map di JavaScript, jadi urutan
+    penyelesaian seri sama dengan web. (Fungsi murni.)
+    """
+    hasil: list[tuple[str | None, float]] = []
+    jendela: list[tuple[str, float]] = []
+    for label, confidence in per_frame:
+        if not label:
+            jendela.clear()
+            hasil.append((None, 0.0))
+            continue
+        jendela.append((label, confidence))
+        if len(jendela) > _SMOOTH_WINDOW:
+            jendela.pop(0)
+
+        rekap: dict[str, list[float]] = {}
+        for isi_label, isi_conf in jendela:
+            catatan = rekap.setdefault(isi_label, [0.0, 0.0])
+            catatan[0] += 1
+            catatan[1] += isi_conf
+
+        terbaik, jumlah, total = label, 0.0, 0.0
+        for isi_label, (count, conf_sum) in rekap.items():
+            if count > jumlah:
+                terbaik, jumlah, total = isi_label, count, conf_sum
+        hasil.append((terbaik, total / jumlah if jumlah else confidence))
+    return hasil
+
+
 def _static_segments(
     frames: list, timestamps: list[int], stage: str
 ) -> tuple[list[Segment], float]:
     """Deteksi rangkaian pose statis: run label stabil dari klasifikasi per frame.
 
     Berlaku untuk stage "abjad" (ejaan huruf) dan "angka" (deret angka).
+    Rantai keputusannya kini sama persis dengan aplikasi web: kisi waktu 66 ms →
+    klasifikasi per sampel → majority-vote 5 sampel → run stabil.
     Mengembalikan (segments, coverage); coverage = rasio frame bertangan yang
     tercakup run valid — pembeda rangkaian asli dari hold sesaat dalam kata.
     """
     kind = "huruf" if stage == "abjad" else "angka"
+    frames, timestamps = _resample_web_grid(frames, timestamps)
     per_frame = predict_frame_labels("BISINDO", stage, frames)
     if not per_frame:
         return [], 0.0
+    if settings.web_smoothing_statis:
+        per_frame = _majority_smooth(per_frame[: len(timestamps)])
 
     runs: list[dict] = []  # {label, start, end, confs}
     for index, (label, confidence) in enumerate(per_frame):
@@ -358,7 +441,7 @@ def _static_segments(
     valid = [
         run
         for run in runs
-        if (run["end"] - run["start"] + 1) >= _MIN_LETTER_RUN
+        if (timestamps[run["end"]] - timestamps[run["start"]]) >= _MIN_LETTER_MS
         and sum(run["confs"]) / len(run["confs"]) >= settings.min_confidence
     ]
 
@@ -368,7 +451,8 @@ def _static_segments(
         if (
             previous is not None
             and previous["label"] == run["label"]
-            and run["start"] - previous["end"] <= _LETTER_MERGE_GAP
+            and timestamps[run["start"]] - timestamps[previous["end"]]
+            <= _LETTER_MERGE_GAP_MS
         ):
             previous["end"] = run["end"]
             previous["confs"].extend(run["confs"])

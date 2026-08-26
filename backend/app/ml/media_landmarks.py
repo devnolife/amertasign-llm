@@ -152,6 +152,31 @@ def _equalize(bgr):
     return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
 
 
+# Unggahan mobile kerap dikompresi aplikasi/OS ke resolusi rendah (mis. 240-360p)
+# sebelum sampai server; pada frame sekecil itu tangan tinggal puluhan piksel
+# dan deteksi MediaPipe gampang gagal. Frame bersisi terpendek < ambang ini
+# diperbesar dulu (INTER_CUBIC) sampai sisi terpendeknya = ambang. Landmark
+# keluaran MediaPipe ternormalisasi 0-1 sehingga tidak perlu koreksi koordinat;
+# video/gambar beresolusi normal tidak tersentuh (no-op).
+_MIN_SHORT_SIDE = 480
+
+
+def _upscale_if_small(frame):
+    """Perbesar frame BGR bila sisi terpendeknya < _MIN_SHORT_SIDE piksel."""
+    import cv2
+
+    height, width = frame.shape[:2]
+    short = min(height, width)
+    if short >= _MIN_SHORT_SIDE:
+        return frame
+    scale = _MIN_SHORT_SIDE / short
+    return cv2.resize(
+        frame,
+        (int(round(width * scale)), int(round(height * scale))),
+        interpolation=cv2.INTER_CUBIC,
+    )
+
+
 def _imports():
     try:
         import cv2
@@ -203,6 +228,7 @@ def _detect_frame_hands(frame, num_hands: int) -> list[dict]:
     """
     cv2, mp, BaseOptions, HandLandmarker, Options, RunningMode = _imports()
     model_path = _require_hand_model()
+    frame = _upscale_if_small(frame)
     for variant in (frame, _equalize(frame)):
         rgb = cv2.cvtColor(variant, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -275,7 +301,7 @@ def video_sampled_frame_hands(
                 ok, frame = capture.read()
                 if not ok:
                     continue
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                rgb = cv2.cvtColor(_upscale_if_small(frame), cv2.COLOR_BGR2RGB)
                 result = detector.detect(
                     mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 )
@@ -331,7 +357,7 @@ def _video_pass(
                 if frame_index % stride == 0:
                     if equalize:
                         frame = _equalize(frame)
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    rgb = cv2.cvtColor(_upscale_if_small(frame), cv2.COLOR_BGR2RGB)
                     timestamp_ms = int(frame_index * 1000.0 / fps)
                     result = detector.detect_for_video(
                         mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
