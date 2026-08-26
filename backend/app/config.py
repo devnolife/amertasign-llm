@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     # default supaya produksi tidak menulis berkas.
     record_kata_payloads: bool = False
 
+    # Mirror-TTA stage huruf/angka. Diagnosis 26 Agu: video yang tercermin
+    # (kamera depan HP kerap menyimpan berkas ter-mirror, dan pengguna kidal
+    # menghasilkan bentuk cermin dari peraga dataset) menjatuhkan akurasi
+    # huruf 0.846 -> 0.462 dengan PD tetap 0.87-1.00 (salah dengan yakin).
+    # Stage kata sudah kebal lewat Swap-TTA; huruf/angka belum. Bila aktif,
+    # proba dihitung dua kali (apa adanya + cermin) dan varian dengan PD
+    # top-1 tertinggi yang dipakai. Biaya: satu predict_proba MLP tambahan.
+    mirror_tta_statis: bool = True
+
     # Konfigurasi LLM (dipakai pada tahap kalimat / Fase 5) — pluggable
     llm_provider: str = "stub"  # stub | openai-compatible
     llm_base_url: str = ""

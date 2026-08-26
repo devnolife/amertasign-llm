@@ -84,6 +84,39 @@ def max_hands_for_mode(mode: str) -> int:
     return 2 if mode == "BISINDO" else 1
 
 
+def mirror_frame_features(features: np.ndarray, max_hands: int = 2) -> np.ndarray:
+    """Cerminkan vektor fitur frame secara horizontal (sumbu x).
+
+    Bekerja langsung di ruang fitur `frame_to_features`, jadi tidak perlu
+    mendeteksi ulang landmark: sumbu x tiap titik dinegasikan (fitur sudah
+    relatif terhadap wrist, sehingga negasi = pencerminan sempurna) dan slot
+    [Left, Right] ditukar karena tangan kiri pada cermin menjadi tangan kanan.
+
+    Menerima (F,) maupun (n, F). Fungsi murni — diuji unit test.
+    """
+    arr = np.asarray(features, dtype=np.float32)
+    satu_baris = arr.ndim == 1
+    if satu_baris:
+        arr = arr.reshape(1, -1)
+    if arr.ndim != 2:
+        raise ValueError("features harus 1D (F,) atau 2D (n, F)")
+
+    lebar = FEATURES_PER_HAND * max_hands
+    if arr.shape[1] != lebar:
+        raise ValueError(
+            f"lebar fitur {arr.shape[1]} tidak cocok dgn max_hands={max_hands}"
+        )
+
+    out = arr.copy()
+    out[:, 0::3] *= -1.0  # sumbu x tiap landmark
+    if max_hands >= 2:
+        kiri = out[:, :FEATURES_PER_HAND].copy()
+        kanan = out[:, FEATURES_PER_HAND : FEATURES_PER_HAND * 2].copy()
+        out[:, :FEATURES_PER_HAND] = kanan
+        out[:, FEATURES_PER_HAND : FEATURES_PER_HAND * 2] = kiri
+    return out[0] if satu_baris else out
+
+
 def sequence_to_features(frames: Iterable[Iterable], max_hands: int = 2) -> np.ndarray:
     """Ubah urutan frame -> array (T, F) untuk model temporal."""
     feats = [frame_to_features(frame, max_hands=max_hands) for frame in frames]

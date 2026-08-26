@@ -35,6 +35,7 @@ from app.ml.live_recorder import record_kata_payload
 from app.ml.normalize import (
     frame_to_features,
     max_hands_for_mode,
+    mirror_frame_features,
     sequence_feature_vector,
     sequence_feature_vector_v2,
 )
@@ -52,6 +53,100 @@ _cache: dict[str, Optional[dict]] = {}
 # Bobot ensemble kata: GRU dominan (val acc 97,5-97,9% vs MLP 95,4%).
 _ENSEMBLE_W_GRU = 0.7
 _ENSEMBLE_W_MLP = 0.3
+
+# Stage yang memakai model frame tunggal (MLP) dan karenanya bisa dibantu
+# Mirror-TTA. Stage "kata" TIDAK termasuk: fiturnya vektor sekuens dan sudah
+# ditangani Swap-TTA di predict_sequence.
+_STATIS_STAGES = ("abjad", "angka", "statis")
+
+# Orientasi cermin dipakai bila SKOR ORIENTASI unggul sebesar margin ini.
+# Skor = kestabilan label antar-frame x rata-rata PD label modal. Kestabilan
+# saja tidak cukup: pada gestur ANGKA yang ditahan diam, orientasi salah pun
+# menghasilkan label konsisten sepanjang video. Confidence saja juga tidak
+# cukup: orientasi salah tetap memberi PD 0,87-1,00 (salah dengan yakin).
+# Hasil sapu parameter 26 Agu (52 video huruf + 28 video angka, tiap video
+# diuji dalam 2 orientasi):
+#                       huruf asli/cermin     angka asli/cermin
+#   tanpa TTA           0,923 / 0,519         1,000 / 0,179
+#   kestabilan  (0,03)  0,904 / 0,865         0,964 / 0,464
+#   stabil x PD (0,03)  0,904 / 0,846         0,964 / 0,750   <- dipakai
+# Bukti: hasil_sapu_mirror4.json + hasil_sapu_mirror_angka4.json.
+_MIRROR_MARGIN = 0.03
+
+
+def _kestabilan(proba: np.ndarray) -> float:
+    """Rasio frame yang label top-1-nya sama dengan label terbanyak.
+
+    Orientasi yang benar menghasilkan label yang konsisten sepanjang pose
+    ditahan; orientasi yang salah lebih sering berpindah-pindah label.
+    (Fungsi murni — diuji unit test.)
+    """
+    if proba.size == 0:
+        return 0.0
+    top = np.argmax(proba, axis=1)
+    _, counts = np.unique(top, return_counts=True)
+    return float(counts.max() / len(top))
+
+
+def _skor_orientasi(proba: np.ndarray) -> float:
+    """Kestabilan label x rata-rata PD pada frame berlabel modal.
+
+    Menggabungkan dua sinyal yang masing-masing bisa ditipu: kestabilan buta
+    pada pose diam, confidence buta pada "salah dengan yakin".
+    """
+    if proba.size == 0:
+        return 0.0
+    top = np.argmax(proba, axis=1)
+    vals, counts = np.unique(top, return_counts=True)
+    modal = vals[int(np.argmax(counts))]
+    pilih = top == modal
+    stabil = float(pilih.mean())
+    pd_modal = float(proba[pilih].max(axis=1).mean())
+    return stabil * pd_modal
+
+
+def _mirror_tta_proba(clf, features: np.ndarray, max_hands: int) -> np.ndarray:
+    """Proba untuk SATU rekaman, memilih orientasi asli atau cerminnya.
+
+    Model huruf/angka tidak pernah dilatih invarian pencerminan: rekaman
+    ter-mirror (kamera depan HP / pengguna kidal) membuatnya salah DENGAN
+    YAKIN, bukan ragu, sehingga tidak tersaring ambang confidence.
+
+    Keputusan diambil SEKALI untuk seluruh rekaman — sebuah video seluruhnya
+    tercermin atau seluruhnya tidak. Memilih per frame terbukti memunculkan
+    huruf hantu baru karena frame transisi ikut menguat.
+    """
+    proba = clf.predict_proba(features)
+    try:
+        cermin = clf.predict_proba(mirror_frame_features(features, max_hands))
+    except (ValueError, TypeError):
+        # Lebar fitur tak terduga (mis. bundle lama) -> perilaku lama.
+        return proba
+    if cermin.shape != proba.shape:
+        return proba
+    if _skor_orientasi(cermin) - _skor_orientasi(proba) > _MIRROR_MARGIN:
+        return cermin
+    return proba
+
+
+def _frame_proba(
+    clf,
+    features: np.ndarray,
+    stage: str,
+    max_hands: int,
+    urutan: bool = False,
+) -> np.ndarray:
+    """predict_proba stage frame tunggal; Mirror-TTA hanya untuk urutan frame.
+
+    `urutan=True` dipakai jalur VIDEO, yang mengirim seluruh frame sekaligus
+    sehingga kestabilan antar-frame bisa dihitung. Jalur live (satu frame per
+    panggilan) tidak memakai Mirror-TTA: tanpa konteks antar-frame, keputusan
+    hanya bisa bersandar pada confidence, dan itu terbukti tidak dapat
+    dipercaya untuk soal pencerminan.
+    """
+    if urutan and settings.mirror_tta_statis and stage in _STATIS_STAGES:
+        return _mirror_tta_proba(clf, features, max_hands)
+    return clf.predict_proba(features)
 
 
 def _model_path(mode: str, stage: str) -> Path:
@@ -147,7 +242,7 @@ def predict_frame(payload: FramePayload, top_k: int = 3) -> RecognitionResult:
     hands = clean_hands(list(payload.hands))
     features = frame_to_features(hands, max_hands=max_hands).reshape(1, -1)
     return _predict_with_bundle(
-        bundle, features, payload.mode, payload.stage, top_k
+        bundle, features, payload.mode, payload.stage, top_k, max_hands
     )
 
 
@@ -196,7 +291,8 @@ def predict_frame_labels(
             indices.append(i)
     if not features:
         return results
-    proba = clf.predict_proba(np.stack(features))
+    # Satu keputusan orientasi untuk seluruh urutan (lihat _mirror_tta_proba).
+    proba = _frame_proba(clf, np.stack(features), stage, max_hands, urutan=True)
     best = np.argmax(proba, axis=1)
     for row, frame_index in enumerate(indices):
         label_index = int(best[row])
@@ -213,10 +309,13 @@ def _predict_with_bundle(
     mode: str,
     stage: str,
     top_k: int,
+    max_hands: int | None = None,
 ) -> RecognitionResult:
     clf = bundle["clf"]
     labels = bundle["labels"]
-    proba = clf.predict_proba(features)[0]
+    if max_hands is None:
+        max_hands = bundle.get("max_hands", max_hands_for_mode(mode))
+    proba = _frame_proba(clf, features, stage, max_hands)[0]
     return _result_from_proba(proba, labels, mode, stage, top_k)
 
 

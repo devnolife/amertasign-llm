@@ -81,6 +81,15 @@ def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[
 _MIN_LETTER_RUN = 6  # ≈0,4 dtk menahan satu huruf agar dihitung sebagai segmen
 _LETTER_MERGE_GAP = 3  # sela kecil (transisi) antar run label sama → digabung
 _LETTER_COVERAGE_MIN = 0.55  # run huruf harus menutupi mayoritas frame bertangan
+# Penindasan huruf hantu (26 Agu). Frame transisi saat tangan bergerak masuk /
+# keluar pose ikut diklasifikasi dan bisa lolos sebagai "huruf" kedua yang tak
+# pernah diperagakan (mis. C -> "CO", Q -> "XL"). Aplikasi web tidak mengalami
+# ini karena hanya merangkai label yang stabil >= 1,1 detik. Dua aturan di
+# bawah meniru perilaku itu tanpa mengorbankan ejaan asli, yang tiap hurufnya
+# ditahan kira-kira sama lama.
+_GHOST_MAX_MS = 600  # run lebih lama dari ini tidak pernah dianggap hantu
+_GHOST_RATIO = 0.5  # run < 50% durasi run terpanjang dianggap transisi
+_LETTER_SAME_MERGE_MS = 1200  # run label sama & berdekatan -> satu huruf
 _WORD_OVERRIDE_CONF = 0.9  # model kata sangat yakin → 2 hold huruf dianggap bagian kata
 
 # Segmentasi gestur KATA meniru persis aturan web (amertasign-nextjs
@@ -381,6 +390,50 @@ def _static_segments(
     )
 
 
+def _drop_ghost_letters(segments: list[Segment]) -> list[Segment]:
+    """Buang segmen huruf yang hanya berupa fase transisi, lalu satukan kembaran.
+
+    Dua aturan, keduanya berbasis WAKTU seperti aplikasi web:
+    1. Segmen sangat pendek (< _GHOST_MAX_MS) yang berdampingan dengan segmen
+       jauh lebih panjang (< _GHOST_RATIO x terpanjang) dibuang.
+    2. Segmen bertetangga berlabel sama dengan jeda kecil digabung, supaya satu
+       huruf yang sempat terputus tidak terbaca dua kali ("AA").
+
+    Ejaan asli tidak terdampak: tiap hurufnya ditahan kira-kira sama lama,
+    sehingga tak ada yang di bawah setengah durasi terpanjang.
+    (Fungsi murni — diuji unit test.)
+    """
+    if len(segments) < 2:
+        return segments
+
+    terpanjang = max(s.endMs - s.startMs for s in segments)
+    disaring = [
+        s
+        for s in segments
+        if (s.endMs - s.startMs) >= _GHOST_MAX_MS
+        or (s.endMs - s.startMs) >= _GHOST_RATIO * terpanjang
+    ]
+    if not disaring:
+        disaring = list(segments)
+
+    hasil: list[Segment] = [disaring[0]]
+    for segment in disaring[1:]:
+        sebelumnya = hasil[-1]
+        if (
+            segment.label == sebelumnya.label
+            and segment.startMs - sebelumnya.endMs <= _LETTER_SAME_MERGE_MS
+        ):
+            hasil[-1] = sebelumnya.model_copy(
+                update={
+                    "endMs": segment.endMs,
+                    "confidence": max(sebelumnya.confidence, segment.confidence),
+                }
+            )
+        else:
+            hasil.append(segment)
+    return hasil
+
+
 def _letter_segments(frames: list, timestamps: list[int]) -> tuple[list[Segment], float]:
     """Deteksi rangkaian huruf (dipakai jalur stage auto)."""
     return _static_segments(frames, timestamps, "abjad")
@@ -449,6 +502,7 @@ def _static_video_result(temp_path: Path, stage: str) -> RecognitionResult:
     segments: list[Segment] = []
     if frames:
         segments, _ = _static_segments(frames, timestamps, stage)
+        segments = _drop_ghost_letters(segments)
 
     if len(segments) >= 2:
         result = _multi_segment_result(segments, [])
@@ -578,6 +632,10 @@ def _auto_video_result(temp_path: Path) -> RecognitionResult:
             multi = letter_track
         elif len(word_track) >= 2:
             multi = word_track
+        if multi is letter_track and multi is not None:
+            # Keputusan ejaan-vs-kata tetap memakai run asli (coverage), tetapi
+            # yang ditampilkan sudah bersih dari huruf transisi.
+            multi = _drop_ghost_letters(multi)
         if multi:
             return _multi_segment_result(multi, singles)
 
