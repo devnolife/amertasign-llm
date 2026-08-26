@@ -69,9 +69,17 @@ _STATIS_STAGES = ("abjad", "angka", "statis")
 #                       huruf asli/cermin     angka asli/cermin
 #   tanpa TTA           0,923 / 0,519         1,000 / 0,179
 #   kestabilan  (0,03)  0,904 / 0,865         0,964 / 0,464
-#   stabil x PD (0,03)  0,904 / 0,846         0,964 / 0,750   <- dipakai
-# Bukti: hasil_sapu_mirror4.json + hasil_sapu_mirror_angka4.json.
+#   stabil x PD (0,03)  0,904 / 0,846         0,964 / 0,750   <- huruf
+#   stabil x PD (0,01)  (tidak diuji utk huruf) 0,964 / 0,821  <- angka
+# Margin per stage: digit BISINDO ditahan DIAM sehingga skor kestabilan kedua
+# orientasi nyaris seri — angka butuh margin lebih tipis agar cermin terpilih;
+# huruf punya fase transisi yang membedakan orientasi, 0,03 tetap terbaik.
+# Augmentasi cermin saat TRAINING angka justru DILARANG: cermin antar kelas
+# saling tabrak (cermin "13"="7", "2"="3", "5"="10"), terbukti val turun
+# 0,931 -> 0,907 saat dicoba 26 Agu. Bukti: hasil_sapu_mirror4.json +
+# hasil_sapu_mirror_angka4.json + logs/retrain-angka-cermin.log.
 _MIRROR_MARGIN = 0.03
+_MIRROR_MARGIN_STAGE = {"angka": 0.01}
 
 
 def _kestabilan(proba: np.ndarray) -> float:
@@ -105,7 +113,9 @@ def _skor_orientasi(proba: np.ndarray) -> float:
     return stabil * pd_modal
 
 
-def _mirror_tta_proba(clf, features: np.ndarray, max_hands: int) -> np.ndarray:
+def _mirror_tta_proba(
+    clf, features: np.ndarray, max_hands: int, margin: float = _MIRROR_MARGIN
+) -> np.ndarray:
     """Proba untuk SATU rekaman, memilih orientasi asli atau cerminnya.
 
     Model huruf/angka tidak pernah dilatih invarian pencerminan: rekaman
@@ -124,7 +134,7 @@ def _mirror_tta_proba(clf, features: np.ndarray, max_hands: int) -> np.ndarray:
         return proba
     if cermin.shape != proba.shape:
         return proba
-    if _skor_orientasi(cermin) - _skor_orientasi(proba) > _MIRROR_MARGIN:
+    if _skor_orientasi(cermin) - _skor_orientasi(proba) > margin:
         return cermin
     return proba
 
@@ -145,7 +155,12 @@ def _frame_proba(
     dipercaya untuk soal pencerminan.
     """
     if urutan and settings.mirror_tta_statis and stage in _STATIS_STAGES:
-        return _mirror_tta_proba(clf, features, max_hands)
+        return _mirror_tta_proba(
+            clf,
+            features,
+            max_hands,
+            _MIRROR_MARGIN_STAGE.get(stage, _MIRROR_MARGIN),
+        )
     return clf.predict_proba(features)
 
 

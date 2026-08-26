@@ -61,7 +61,20 @@ class Settings(BaseSettings):
     # huruf CERMIN 0.885 (tanpa) -> 0.808 (dengan) — jalur video sudah punya
     # penstabil run + penindasan huruf hantu, smoothing dobel hanya menunda
     # transisi antar huruf. Default MATI; saklar dipertahankan untuk eksperimen.
+    # CATATAN: saklar ini hanya menyentuh jalur FALLBACK (rekaman singkat) —
+    # jalur utama kini pembaca_web_statis di bawah.
     web_smoothing_statis: bool = False
+
+    # Pembaca web UTUH untuk stage huruf/angka pada VIDEO (26 Agu sore).
+    # Meniru persis apa yang DILIHAT pengguna web: label per-frame di bawah
+    # ambang dikosongkan (perilaku /recognize live yang me-reset jendela),
+    # majority-vote 5, lalu hanya label TAMPIL yang bertahan >= 1,1 dtk yang
+    # dirangkai jadi teks. Bukti simulasi-live pada dataset (26 Agu): angka
+    # 28/28, huruf 23/26 — dan keluhan "2 huruf terbaca padahal 1 yang
+    # diperagakan" (huruf hantu transisi) mati oleh syarat stabil 1,1 dtk.
+    # Rekaman terlalu singkat jatuh ke pembaca run 330 ms lama, bukan ke
+    # frame tunggal, supaya Mirror-TTA tetap bekerja.
+    pembaca_web_statis: bool = True
 
     # Konfigurasi LLM (dipakai pada tahap kalimat / Fase 5) — pluggable
     llm_provider: str = "stub"  # stub | openai-compatible

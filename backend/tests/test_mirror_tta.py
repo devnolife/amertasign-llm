@@ -157,6 +157,31 @@ class TestMirrorTtaPrediksi:
         proba = _mirror_tta_proba(self._Clf(), aneh, max_hands=2)
         assert proba.shape == (1, 2)
 
+    def test_margin_per_stage_angka_lebih_tipis(self) -> None:
+        """Digit ditahan diam: kedua orientasi hampir sama stabil, sehingga
+        angka memakai margin 0,01 (huruf tetap 0,03). Bukti sapu 26 Agu:
+        margin 0,01 menaikkan angka-cermin 0,750 -> 0,821 tanpa menurunkan
+        asli. Margin longgar tidak boleh membalik keputusan; margin tipis
+        harus membalik saat cermin unggul tipis."""
+        from app.ml.registry import _MIRROR_MARGIN_STAGE, _mirror_tta_proba
+
+        assert _MIRROR_MARGIN_STAGE["angka"] == pytest.approx(0.01)
+
+        class _UnggulTipis:
+            """Cermin (x negatif) sedikit lebih yakin: selisih skor ~0,02."""
+
+            def predict_proba(self, features: np.ndarray) -> np.ndarray:
+                rows = np.atleast_2d(features)
+                cermin = float(rows[0][0::3].sum()) < 0
+                baris = [0.08, 0.92] if cermin else [0.10, 0.90]
+                return np.array([baris] * len(rows))
+
+        urutan = self._urutan()
+        tipis = _mirror_tta_proba(_UnggulTipis(), urutan, max_hands=2, margin=0.01)
+        longgar = _mirror_tta_proba(_UnggulTipis(), urutan, max_hands=2, margin=0.03)
+        assert int(np.argmax(tipis[0])) == 1  # cermin dipakai
+        assert float(longgar[0][1]) == pytest.approx(0.90)  # tetap asli
+
     def test_jalur_frame_tunggal_tidak_memakai_mirror(self) -> None:
         """Jalur live (satu frame per panggilan) sengaja tidak dicermin."""
         from app.ml.registry import _frame_proba

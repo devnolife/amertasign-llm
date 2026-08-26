@@ -90,6 +90,15 @@ def _merge_candidates(results: list[RecognitionResult], limit: int = 5) -> list[
 _SEND_INTERVAL_MS = 66  # web SEND_INTERVAL_MS (~15 fps)
 _SMOOTH_WINDOW = 5  # web SMOOTH_WINDOW
 
+# Pembaca web UTUH (label TAMPIL) — jalur utama stage abjad/angka video sejak
+# 26 Agu sore. Pengguna web tidak pernah membaca run label mentah: server
+# (/recognize) mengosongkan teks di bawah min_confidence (dan hasil kosong
+# me-reset jendela majority), lalu yang "terbaca" hanyalah label yang bertahan
+# lama di layar. Label transisi sekejap — sumber keluhan "2 huruf terbaca
+# padahal 1 yang diperagakan" — tidak pernah tampil cukup lama untuk terbaca.
+_WEB_STABLE_MS = 1100  # label tampil harus bertahan selama ini agar dirangkai
+_WEB_MERGE_GAP_MS = 350  # kedip deteksi singkat tidak memutus label tampil
+
 # Parameter segmentasi rangkaian huruf — berbasis WAKTU (bukan jumlah frame)
 # supaya hasilnya sama untuk video 30 fps maupun 60 fps. Nilainya menyamai
 # aturan frame lama pada kisi 66 ms: 6 sampel ≈ 330 ms, 3 sampel ≈ 200 ms.
@@ -407,14 +416,87 @@ def _majority_smooth(
     return hasil
 
 
+def _web_reader_segments(
+    per_frame: list[tuple[str | None, float]],
+    timestamps: list[int],
+    kind: str,
+    n_bertangan: int,
+) -> tuple[list[Segment], float]:
+    """Pembaca web utuh: rangkaian label yang benar-benar TERBACA pengguna web.
+
+    Tiga lapis, semuanya salinan perilaku web:
+    1. Gating ambang per frame — /recognize live mengembalikan teks KOSONG di
+       bawah min_confidence, dan hasil kosong me-reset jendela majority
+       (SignRecognizer.tsx handleStreamResult).
+    2. Majority-vote 5 sampel → label TAMPIL di layar.
+    3. Hanya label tampil yang bertahan >= _WEB_STABLE_MS yang dirangkai; run
+       label sama yang terputus kedip <= _WEB_MERGE_GAP_MS digabung dulu
+       supaya kedipan deteksi tidak menggagalkan syarat stabil.
+    (Fungsi murni — diuji unit test.)
+    """
+    gated = [
+        (label, confidence)
+        if label and confidence >= settings.min_confidence
+        else (None, 0.0)
+        for label, confidence in per_frame
+    ]
+    tampil = _majority_smooth(gated)
+
+    runs: list[dict] = []  # {label, start, end, confs} — indeks kisi 66 ms
+    for index, (label, confidence) in enumerate(tampil):
+        if label is None:
+            continue
+        if runs and runs[-1]["label"] == label and index - runs[-1]["end"] <= 1:
+            runs[-1]["end"] = index
+            runs[-1]["confs"].append(confidence)
+        else:
+            runs.append(
+                {"label": label, "start": index, "end": index, "confs": [confidence]}
+            )
+
+    merged: list[dict] = []
+    for run in runs:
+        previous = merged[-1] if merged else None
+        if (
+            previous is not None
+            and previous["label"] == run["label"]
+            and timestamps[run["start"]] - timestamps[previous["end"]]
+            <= _WEB_MERGE_GAP_MS
+        ):
+            previous["end"] = run["end"]
+            previous["confs"].extend(run["confs"])
+        else:
+            merged.append(run)
+
+    stabil = [
+        run
+        for run in merged
+        if timestamps[run["end"]] - timestamps[run["start"]] >= _WEB_STABLE_MS
+    ]
+    segments = [
+        Segment(
+            label=run["label"],
+            kind=kind,
+            confidence=round(sum(run["confs"]) / len(run["confs"]), 4),
+            startMs=timestamps[run["start"]],
+            endMs=timestamps[run["end"]],
+        )
+        for run in stabil
+    ]
+    coverage = sum(run["end"] - run["start"] + 1 for run in stabil) / n_bertangan
+    return segments, coverage
+
+
 def _static_segments(
     frames: list, timestamps: list[int], stage: str
 ) -> tuple[list[Segment], float]:
     """Deteksi rangkaian pose statis: run label stabil dari klasifikasi per frame.
 
     Berlaku untuk stage "abjad" (ejaan huruf) dan "angka" (deret angka).
-    Rantai keputusannya kini sama persis dengan aplikasi web: kisi waktu 66 ms →
-    klasifikasi per sampel → majority-vote 5 sampel → run stabil.
+    Jalur UTAMA = pembaca web utuh (_web_reader_segments) — persis yang dilihat
+    pengguna web live. Rekaman terlalu singkat untuk aturan stabil 1,1 dtk
+    jatuh ke pembaca run 330 ms lama di bawah, supaya tetap ada jawaban dan
+    Mirror-TTA tetap bekerja (bukan ke frame tunggal).
     Mengembalikan (segments, coverage); coverage = rasio frame bertangan yang
     tercakup run valid — pembeda rangkaian asli dari hold sesaat dalam kata.
     """
@@ -423,8 +505,20 @@ def _static_segments(
     per_frame = predict_frame_labels("BISINDO", stage, frames)
     if not per_frame:
         return [], 0.0
+    per_frame = per_frame[: len(timestamps)]
+    n_bertangan = max(1, sum(1 for hands in frames if hands))
+
+    if settings.pembaca_web_statis:
+        segments, coverage = _web_reader_segments(
+            per_frame, timestamps, kind, n_bertangan
+        )
+        if segments:
+            return segments, coverage
+        # Tidak ada label yang stabil 1,1 dtk (rekaman sangat singkat) —
+        # lanjut ke pembaca run lama di bawah.
+
     if settings.web_smoothing_statis:
-        per_frame = _majority_smooth(per_frame[: len(timestamps)])
+        per_frame = _majority_smooth(per_frame)
 
     runs: list[dict] = []  # {label, start, end, confs}
     for index, (label, confidence) in enumerate(per_frame):
@@ -686,6 +780,8 @@ def _auto_video_result(temp_path: Path) -> RecognitionResult:
         if result is not None and result.model_loaded and result.candidates
     ]
 
+    letter_track: list[Segment] = []
+    letter_coverage = 0.0
     if frames:
         letter_track, letter_coverage = _letter_segments(frames, timestamps)
         word_track = _word_segments(frames, timestamps)
@@ -743,7 +839,61 @@ def _auto_video_result(temp_path: Path) -> RecognitionResult:
             note=note,
         )
 
-    winner = max(singles, key=lambda r: (bool(r.text), r.confidence))
+    # Arbitrase tunggal (permintaan Asad 26 Agu: "fokus kata dulu, baru huruf"):
+    # 1. HOLD STATIS menang lebih dulu: satu label huruf yang TAMPIL stabil
+    #    >= 1,1 dtk dan menutupi mayoritas rekaman (pembaca web) hampir pasti
+    #    pose statis yang disengaja — kecuali model kata SANGAT yakin (>= 0,9;
+    #    beberapa kata memang nyaris diam, mis. "Ingat" di telinga).
+    # 2. KATA DULU: di luar hold statis, kata >= ambang kata menang tanpa adu
+    #    PD lintas model — softmax frame statis (26/19 kelas) hampir selalu
+    #    jenuh ~0,99, sedangkan PD kata wajar 0,5-0,9 (63 kelas), jadi adu PD
+    #    mentah membuat huruf/angka hampir selalu mencuri kata yang benar.
+    # 3. Sisanya: aturan lama (ada-teks, lalu confidence).
+    word_conf_tunggal = (
+        sequence_result.confidence
+        if sequence_result is not None
+        and sequence_result.model_loaded
+        and sequence_result.text
+        else 0.0
+    )
+    hold_statis = (
+        len(letter_track) == 1 and letter_coverage >= _LETTER_COVERAGE_MIN
+    )
+    if hold_statis and word_conf_tunggal < _WORD_OVERRIDE_CONF:
+        segment = letter_track[0]
+        return RecognitionResult(
+            text=segment.label,
+            kind=segment.kind,
+            confidence=segment.confidence,
+            candidates=_merge_candidates(
+                [
+                    RecognitionResult(
+                        text=segment.label,
+                        kind=segment.kind,
+                        confidence=segment.confidence,
+                        candidates=[
+                            Candidate(
+                                label=segment.label,
+                                confidence=segment.confidence,
+                                kind=segment.kind,
+                            )
+                        ],
+                        mode="BISINDO",
+                        stage="auto",
+                        model_loaded=True,
+                    )
+                ]
+                + singles
+            ),
+            mode="BISINDO",
+            stage="auto",
+            model_loaded=True,
+            # Kontrak lama dipertahankan: satu gerakan -> tanpa segments[].
+        )
+    if word_conf_tunggal >= settings.min_confidence_kata:
+        winner = sequence_result
+    else:
+        winner = max(singles, key=lambda r: (bool(r.text), r.confidence))
     return RecognitionResult(
         text=winner.text,
         kind=winner.kind,
