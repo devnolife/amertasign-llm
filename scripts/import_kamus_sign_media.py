@@ -20,6 +20,12 @@ Perilaku:
 - Idempoten: sumber yang sudah pernah diimpor (checksum sama dengan backup
   atau target) dilewati.
 
+Thumbnail (--thumbs) diambil dari frame tengah video untuk SEMUA kategori,
+termasuk alfabet avatar male, agar preview menampilkan peraga yang sama dengan
+videonya. Tambahkan --force untuk membuat ulang thumbnail yang sudah ada
+(tanpa perlu menghapusnya manual), atau --pertahankan-foto-alfabet untuk
+kembali ke perilaku lama yang menyimpan foto studio alfabet male.
+
 Urutan pemakaian dari root repositori:
     backend/.venv/bin/python scripts/import_kamus_sign_media.py
     cd backend && .venv/bin/python scripts/normalize_sign_media.py --jobs 4 && cd ..
@@ -156,10 +162,18 @@ def _video_duration_s(path: Path) -> float:
         return 0.0
 
 
-def build_thumbnails() -> None:
+def build_thumbnails(*, force: bool = False, keep_alfabet_photos: bool = False) -> None:
     """Buat/segarkan thumbnail .jpg dari frame tengah tiap video.
 
-    Foto studio alfabet avatar male (bentuk tangan statis) dipertahankan.
+    Semua kategori diperlakukan sama: preview diambil dari potongan video
+    peraganya sendiri, sehingga orang di gambar selalu sama dengan orang di
+    videonya.
+
+    force: buat ulang walau .jpg sudah ada dan lebih baru dari videonya
+        (menembus penyaring mtime, sehingga thumbnail lama benar-benar
+        terganti tanpa perlu dihapus manual).
+    keep_alfabet_photos: perilaku lama — foto studio alfabet avatar male
+        (bentuk tangan statis) dipertahankan. Harus diminta eksplisit.
     """
     root = media_root()
     if not root.is_dir():
@@ -168,27 +182,32 @@ def build_thumbnails() -> None:
     made = skipped = failed = 0
     for video in sorted(root.rglob("*.mp4")):
         thumb = video.with_suffix(".jpg")
-        if video.parent == male_alfabet and thumb.exists():
+        if keep_alfabet_photos and video.parent == male_alfabet and thumb.exists():
             skipped += 1
             continue
-        if thumb.exists() and thumb.stat().st_mtime >= video.stat().st_mtime:
+        if not force and thumb.exists() and thumb.stat().st_mtime >= video.stat().st_mtime:
             skipped += 1
             continue
         midpoint = _video_duration_s(video) / 2
+        # Tulis ke berkas sementara dulu: bila ffmpeg gagal di tengah jalan,
+        # thumbnail lama tetap utuh.
+        staged = thumb.with_name(f".{thumb.name}.tmp.jpg")
         result = subprocess.run(
             [
                 "ffmpeg", "-y", "-loglevel", "error",
                 "-ss", f"{midpoint:.3f}", "-i", str(video),
                 "-frames:v", "1", "-q:v", "3",
-                str(thumb),
+                str(staged),
             ],
             capture_output=True,
             text=True,
             timeout=60,
         )
-        if result.returncode == 0 and thumb.exists():
+        if result.returncode == 0 and staged.exists() and staged.stat().st_size > 0:
+            staged.replace(thumb)
             made += 1
         else:
+            staged.unlink(missing_ok=True)
             failed += 1
             print(f"  GAGAL thumbnail {video.relative_to(root)}: {result.stderr.strip()[:120]}")
     print(f"Thumbnail: {made} dibuat, {skipped} dilewati, {failed} gagal")
@@ -204,9 +223,22 @@ def main() -> int:
         action="store_true",
         help="buat thumbnail dari video (jalankan setelah normalize_sign_media)",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="buat ulang thumbnail walau .jpg sudah ada dan lebih baru dari videonya",
+    )
+    parser.add_argument(
+        "--pertahankan-foto-alfabet",
+        dest="keep_alfabet_photos",
+        action="store_true",
+        help="perilaku lama: foto studio alfabet avatar male tidak diganti",
+    )
     args = parser.parse_args()
+    if not args.thumbs and (args.force or args.keep_alfabet_photos):
+        parser.error("--force dan --pertahankan-foto-alfabet hanya berlaku dengan --thumbs")
     if args.thumbs:
-        build_thumbnails()
+        build_thumbnails(force=args.force, keep_alfabet_photos=args.keep_alfabet_photos)
     else:
         import_videos()
     return 0
